@@ -59,9 +59,14 @@ function selectKeywordsForRun(): string[] {
 /**
  * Log a single warn per run when analyst signals are absent or stale.
  * Called once at the top of runResearcher() — never inside the per-product loop.
+ *
+ * Emits two records:
+ *   1. A console log line (C3 spec text, byte-for-byte).
+ *   2. A structured appendError entry (level: warn) for the dashboard pipeline.
  */
-function logSignalStatus(signals: AnalystSignals | null | undefined): void {
+export function logSignalStatus(signals: AnalystSignals | null | undefined): void {
   if (isSignalsFresh(signals)) return;
+  console.log('[researcher] using neutral signal weights — stale or insufficient data');
   appendError({
     timestamp: new Date().toISOString(),
     agent: 'researcher',
