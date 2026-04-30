@@ -47,11 +47,10 @@ function makeProduct(overrides: Partial<QueuedProduct> & { status: QueuedProduct
     productName: 'Test Supplement',
     tiktokShopId: 'shop-001',
     category: 'supplements',
-    status: 'assets_failed',
     retryCount: 0,
     failHistory: [],
     ...overrides,
-  };
+  } as QueuedProduct;
 }
 
 function makeRecord(status: FailRecord['status'], error: string, attempt = 1): FailRecord {

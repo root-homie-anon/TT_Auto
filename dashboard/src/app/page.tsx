@@ -4,7 +4,7 @@ import { PipelineStages } from '@/components/pipeline-stage';
 import { ProductTable } from '@/components/product-table';
 import { PerformanceTable } from '@/components/performance-table';
 import { ResearchLog } from '@/components/research-log';
-import { AnalystPanel } from '@/components/analyst-panel';
+import { SignalsPanel } from '@/components/signals-panel';
 import { ErrorLog } from '@/components/error-log';
 import { LastRunPanel } from '@/components/last-run-panel';
 import { RunHealthPanel } from '@/components/run-health';
@@ -131,7 +131,7 @@ export default function Dashboard() {
 
         {/* Analyst + Research in 2 columns */}
         <section className="grid gap-6 lg:grid-cols-2">
-          <AnalystPanel signals={data.analystSignals} />
+          <SignalsPanel signals={data.analystSignals} />
           <ResearchLog entries={data.researchLog} />
         </section>
 

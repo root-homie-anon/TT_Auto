@@ -90,6 +90,12 @@ export interface AnalystSignals {
   winningFormats: string[];
   winningHookPatterns: string[];
   minCommissionRateThreshold: number;
+  /**
+   * Number of posted videos with non-zero views that contributed to signal
+   * computation. Written by generateSignals() in C1. Used to determine
+   * whether signals are fresh enough to trust (threshold: >= 3).
+   */
+  contributingVideoCount: number;
   notes: string;
 }
 
