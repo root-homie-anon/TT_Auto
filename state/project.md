@@ -10,6 +10,8 @@
 
 Current phase: **Operational hardening + daily-run discipline.** The phased plan solved correctness and reliability. What remains is automation, observability in the dashboard, and the missing pieces the plan explicitly excluded (auto-posting, TikTok analytics ingest, retry-from-previous-run).
 
+**Last session (2026-04-30):** **Phase C COMPLETE 5/5** — C3 freshness-guard log line (190 tests) + C4 dashboard signals panel Ava replacement of analyst-panel.tsx (216 tests). Phase D opened with D2 auto-post gate Tony design (199 lines). D2a-D2e implementation roadmap defined: D2a approval.ts (Doug) → D2b poster/index.ts (Doug) ‖ D2c approval-panel.tsx (Ava) ‖ D2d approve.ts CLI (Doug) → D2e wire run-pipeline (Doug). D1 USER-VERIFY-blocked on creator/business API cred; D3 needs Tony design.
+
 ## Architecture Snapshot
 
 **Stack:** TypeScript (strict, ESM), Node via `tsx`, Vitest. Next.js dashboard in `dashboard/`. No database — all state is JSON files under `state/` (runtime, gitignored). FFmpeg for video assembly, `edge-tts` for voiceover, Anthropic SDK for scripts, ScrapeCreators API for product data.
