@@ -176,6 +176,8 @@ export type PipelineStage =
   | 'failed';
 
 export interface LastRun {
+  /** Stable id for this pipeline run; the auto-post gate matches its approval against it. */
+  runId?: string;
   timestamp: string;
   productsFound: number;
   videosProduced: number;
