@@ -5,6 +5,8 @@ import { writeAllScripts } from '../src/scriptwriter/index.js';
 import { produceAllVideos } from '../src/video-producer/index.js';
 import { buildPostingPackage, getDailyBriefing } from '../src/content-manager/index.js';
 import { analyzePerformance, generateSignals } from '../src/analyst/index.js';
+import { postApprovedVideos } from '../src/poster/index.js';
+import { createPlatformPoster } from '../src/poster/platform-poster.js';
 import {
   readProductQueue,
   readErrors,
@@ -190,6 +192,25 @@ async function main(): Promise<void> {
     writeHeartbeat('analyst');
     generateSignals();
     analyzePerformance();
+
+    // Step 7: Auto-post gate (D2e). Inert until features.autoPost flips true AND
+    // a real PlatformPoster replaces the not-implemented seam — postApprovedVideos
+    // self-guards on the flag, the per-run approval gate, and expiry.
+    console.log('\n--- Step 7: Auto-Post Gate ---');
+    const posterResult = await postApprovedVideos({ poster: createPlatformPoster() });
+    if (
+      posterResult.postedCount > 0 ||
+      posterResult.skippedCount > 0 ||
+      posterResult.failures.length > 0
+    ) {
+      console.log(
+        `[poster] posted ${posterResult.postedCount}, skipped ${posterResult.skippedCount}, ` +
+          `failed ${posterResult.failures.length}`,
+      );
+    }
+    for (const failure of posterResult.failures) {
+      errors.push(`poster: ${failure.videoId} — ${failure.error}`);
+    }
 
     // Briefing
     console.log('\n' + getDailyBriefing());
