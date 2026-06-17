@@ -367,6 +367,70 @@ describe('getRetryableProducts', () => {
     expect(result).toHaveLength(0);
   });
 
+  // ── B4 consecutive-retry guard (runStartTime) ────────────────────────────
+
+  it('without runStartTime, retries a cooldown-elapsed product (guard opt-in only)', () => {
+    // 6 min ago > 5 min script cooldown — eligible when no run window is passed
+    const lastRetryAt = new Date(NOW.getTime() - 6 * 60 * 1000).toISOString();
+    const product = makeProduct({
+      status: 'script_failed',
+      retryCount: 1,
+      lastRetryAt,
+      failHistory: [makeFailRecord('script_failed', 'Script generation failed: 503', 1)],
+    });
+    setupQueue([product]);
+
+    const result = getRetryableProducts(NOW, undefined /* no runStartTime */);
+    expect(result).toHaveLength(1);
+  });
+
+  it('skips a product already retried this run even after its cooldown has elapsed', () => {
+    // The distinguishing case: the 5-min script cooldown HAS elapsed (retry was 6 min
+    // before NOW), so the cooldown check alone would retry it — but the retry happened
+    // inside the current run window, so the B4 guard skips it.
+    const runStart = new Date(NOW.getTime() - 10 * 60 * 1000); // run began 10 min ago
+    const lastRetryAt = new Date(NOW.getTime() - 6 * 60 * 1000).toISOString(); // retried 6 min ago, in-window
+    const product = makeProduct({
+      status: 'script_failed',
+      retryCount: 1,
+      lastRetryAt,
+      failHistory: [makeFailRecord('script_failed', 'Script generation failed: 503', 1)],
+    });
+    setupQueue([product]);
+
+    expect(getRetryableProducts(NOW, undefined)).toHaveLength(1); // cooldown-only: eligible
+    expect(getRetryableProducts(NOW, undefined, runStart)).toHaveLength(0); // guarded out
+  });
+
+  it('still retries a product whose last retry predates the current run window', () => {
+    const runStart = new Date(NOW.getTime() - 5 * 60 * 1000); // run began 5 min ago
+    const lastRetryAt = new Date(NOW.getTime() - 31 * 60 * 1000).toISOString(); // retried 31 min ago, before run
+    const product = makeProduct({
+      status: 'assets_failed',
+      retryCount: 1,
+      lastRetryAt,
+      failHistory: [makeFailRecord('assets_failed', 'Detail fetch failed: rate limit', 1)],
+    });
+    setupQueue([product]);
+
+    const result = getRetryableProducts(NOW, undefined, runStart);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.id).toBe('prod-001');
+  });
+
+  it('never guards out a first-ever failure (no lastRetryAt) under runStartTime', () => {
+    const runStart = new Date(NOW.getTime() - 5 * 60 * 1000);
+    const product = makeProduct({
+      status: 'assets_failed',
+      retryCount: 0,
+      lastRetryAt: undefined,
+      failHistory: [makeFailRecord('assets_failed', 'Detail fetch failed: 429', 1)],
+    });
+    setupQueue([product]);
+
+    expect(getRetryableProducts(NOW, undefined, runStart)).toHaveLength(1);
+  });
+
   // ── Mixed queue — only eligible products returned ────────────────────────
 
   it('returns only eligible products from a mixed queue', () => {

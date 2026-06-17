@@ -15,6 +15,7 @@ import {
   RETRYABLE_STATUSES,
   resolvePolicy,
   isStructuralFailure,
+  wasRetriedInRun,
   type FailedStatus,
   type RetryConfigOverrides,
 } from './retry-policy.js';
@@ -144,10 +145,17 @@ export function getFailedProducts(maxRetries: number = 3): QueuedProduct[] {
  *    Products with no `lastRetryAt` are always eligible (never retried before).
  * 4. The latest FailRecord does not contain a structural-failure substring for the stage
  *    (those go to dead_letter, not retried).
+ * 5. (B4 consecutive-retry guard, only when `runStartTime` is passed) the product was
+ *    not already retried within the current run's window — see {@link wasRetriedInRun}.
+ *    This is independent of the cooldown, which a long run can outlive.
  *
  * Config overrides via `config.json` `retry` block take precedence over policy defaults.
  */
-export function getRetryableProducts(now: Date, overrides?: RetryConfigOverrides): QueuedProduct[] {
+export function getRetryableProducts(
+  now: Date,
+  overrides?: RetryConfigOverrides,
+  runStartTime?: Date,
+): QueuedProduct[] {
   const queue = readProductQueue();
   const retryable: QueuedProduct[] = [];
 
@@ -172,6 +180,9 @@ export function getRetryableProducts(now: Date, overrides?: RetryConfigOverrides
       const cooldownMs = policy.cooldownMinutes * 60 * 1000;
       if (now.getTime() - lastRetry < cooldownMs) continue;
     }
+
+    // Consecutive-retry guard (B4): never retry a product twice within one run window
+    if (runStartTime && wasRetriedInRun(product.lastRetryAt, runStartTime)) continue;
 
     retryable.push(product);
   }

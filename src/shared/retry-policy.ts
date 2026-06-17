@@ -99,3 +99,21 @@ export function resolvePolicy(
 export function isStructuralFailure(status: FailedStatus, errorString: string): boolean {
   return DEFAULT_STAGE_POLICIES[status].structural.some((sig) => errorString.includes(sig));
 }
+
+/**
+ * Consecutive-retry guard (B4): returns true if the product was already retried
+ * within the current run's window — i.e. `lastRetryAt` is at or after `runStartTime`.
+ *
+ * This is distinct from the per-stage cooldown. A long-running pipeline can outlive
+ * a short cooldown (script stage is only 5 min), so the cooldown alone would let a
+ * product the run already retried become eligible again before the run finishes.
+ * This guard pins the invariant "one retry per product per run" regardless of how
+ * much wall-clock has passed since the retry.
+ *
+ * Boundary is inclusive: a retry stamped exactly at `runStartTime` belongs to this run.
+ * A product never retried (`lastRetryAt` absent) is never guarded out.
+ */
+export function wasRetriedInRun(lastRetryAt: string | undefined, runStartTime: Date): boolean {
+  if (!lastRetryAt) return false;
+  return new Date(lastRetryAt).getTime() >= runStartTime.getTime();
+}

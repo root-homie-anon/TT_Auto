@@ -91,7 +91,7 @@ async function main(): Promise<void> {
     // Retry sweep — reset eligible failed products before research begins
     console.log('--- Retry Sweep ---');
     const sweepNow = new Date();
-    const retryable = getRetryableProducts(sweepNow);
+    const retryable = getRetryableProducts(sweepNow, undefined, new Date(startTime));
 
     if (retryable.length === 0) {
       console.log('[retry-sweep] No products eligible for retry');
