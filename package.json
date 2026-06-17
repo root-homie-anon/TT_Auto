@@ -15,6 +15,7 @@
     "update-commission": "tsx scripts/update-commission.ts",
     "retry": "tsx scripts/run-retry.ts",
     "report": "tsx scripts/weekly-report.ts",
+    "clean-output": "tsx scripts/clean-output.ts",
     "dashboard": "cd dashboard && npm run dev",
     "dashboard:build": "cd dashboard && npm run build"
   },

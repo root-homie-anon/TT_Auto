@@ -29,8 +29,8 @@
     "minScoreToQueue": 65,
     "weights": {
       "salesVelocity": 0.35,
-      "shopPerformance": 0.30,
-      "videoEngagement": 0.20,
+      "shopPerformance": 0.3,
+      "videoEngagement": 0.2,
       "assetAvailability": 0.15
     }
   },
@@ -54,5 +54,8 @@
     "autoPost": false,
     "multiChannel": false,
     "analystFeedbackLoop": true
+  },
+  "content": {
+    "outputRetentionDays": 30
   }
 }
