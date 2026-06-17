@@ -10,6 +10,7 @@ import {
   writePosted,
 } from '../shared/state.js';
 import type { QueuedProduct, VideoQueueItem, PostedVideo } from '../shared/types.js';
+import { postsInTrailingWeek, isAtWeeklyLimit } from './posting-window.js';
 
 function readyDir(productId: string): string {
   const dir = resolve(getProjectRoot(), 'output', 'ready', productId);
@@ -20,16 +21,12 @@ function readyDir(productId: string): string {
 }
 
 function getPostsThisWeek(): PostedVideo[] {
-  const posted = readPosted();
-  const weekAgo = new Date();
-  weekAgo.setDate(weekAgo.getDate() - 7);
-  return posted.filter((p) => new Date(p.postedAt) > weekAgo);
+  return postsInTrailingWeek(readPosted(), new Date());
 }
 
 function isAtPostingLimit(): boolean {
   const config = loadConfig();
-  const postsThisWeek = getPostsThisWeek();
-  return postsThisWeek.length >= config.channel.maxVideosPerWeek;
+  return isAtWeeklyLimit(getPostsThisWeek().length, config.channel.maxVideosPerWeek);
 }
 
 function getNextPostingTime(): string {

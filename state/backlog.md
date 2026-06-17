@@ -36,7 +36,7 @@ Deferred until revenue milestone. No backlog items yet.
 - [ ] **TD1. Output directory cleanup.** `output/YYYY-MM-DD/` grows forever. Add a sweep that deletes folders older than N days (config: `content.outputRetentionDays`, default 30). After Phase A. *Owner: Doug.*
 - [ ] **TD2. `state/errors.json` size discipline.** `trimErrors()` keeps 7 days (per Phase 5 of original plan). Verify it's actually being called — spot-check in `run-pipeline.ts` line 58 confirms it is. Keep an eye on file size in practice. *No action unless size becomes a problem.*
 - [ ] **TD3. Config hot-reload.** Currently config is read at startup. For long-running dashboard dev, a change requires restart. Low priority.
-- [ ] **TD4. Content-manager weekly-limit clock.** Verify the 5-per-week rolling window behaves correctly across week boundaries. Write a targeted test if not already covered. *Owner: Doug or Chris.*
+- [x] **TD4. Content-manager weekly-limit clock.** RESOLVED 2026-06-17 (autonomous cron) — semantics confirmed as a *rolling trailing 7-day window* (a post counts until exactly 7×24h after it was made, strict boundary), extracted to pure `src/content-manager/posting-window.ts` and pinned with boundary tests (6d in / 7d out / 8d out). See OQ3 for the calendar-week-vs-rolling-window finding. *Owner: Doug.*
 - [ ] **TD5. Vitest matrix expansion.** 99 tests exist; not all modules have coverage (e.g., content-manager, analyst lack dedicated test files). Add when touching those files, not as a standalone sweep.
 
 ## Security Review Queue
@@ -48,11 +48,14 @@ Deferred until revenue milestone. No backlog items yet.
 
 - [ ] **OQ1.** Is `Kling` actually intended as primary video generator, or is that aspirational config? Confirm before D3 design work.
 - [ ] **OQ2.** What's the real-world hit rate on ScrapeCreators search quality? Is there a signal in the research-log suggesting we need a second source despite the plan excluding one?
-- [ ] **OQ3.** Does the pilot-cap logic (5/week) correctly count across a calendar week boundary (Sun→Mon) vs. a rolling 7-day window? CLAUDE.md says "per week" — confirm which semantics shipped. *Related: TD4.*
+- [x] **OQ3. ANSWERED 2026-06-17 (autonomous cron).** Enforcement is a **rolling trailing 7-day window**, not a calendar week — `getPostsThisWeek` (now `postsInTrailingWeek`) counts posts with `postedAt > now − 7d`, so a post made last Tuesday still counts this Tuesday. **Mismatch flagged for user:** `getDailyBriefing`'s "Limit resets: <date>" line computes the *next Sunday* (`now + (7 − now.getDay())`), implying a calendar week — this is **cosmetic copy only** (it does not drive enforcement) but can disagree with the real rolling window near a week boundary. Decision for user: either reword the briefing line to reflect the rolling window (e.g. "next slot frees: <oldest in-window post + 7d>") or switch enforcement to calendar-week if that's the intended product semantics. Pure window logic + boundary tests landed this firing. *Related: TD4 (resolved).*
 
 ---
 
 ## Done
+
+### Tech Debt / Research
+- **TD4 + OQ3.** Weekly-limit clock semantics confirmed + pinned (2026-06-17, autonomous cron). Extracted the pilot-cap window math out of `content-manager/index.ts` into a pure, tested `src/content-manager/posting-window.ts` — `postsInTrailingWeek(posted, now)` (strict `> now−7d` boundary) + `isAtWeeklyLimit(count, max)` (inclusive `>=`). `content-manager` now delegates (`getPostsThisWeek`/`isAtPostingLimit` are thin wrappers; behaviour byte-identical to the prior inline `weekAgo` filter). First dedicated content-manager test file (advances TD5) — `src/content-manager/__tests__/posting-window.test.ts`, 10 cases: empty, 1d/6d in-window, exactly-7d-out (strict), 8d-out, mixed-set ordering, and the at-limit boundary matrix (0/4/5/6 vs cap 5). **Finding (OQ3):** enforcement is a rolling 7-day window; `getDailyBriefing`'s "Limit resets" line uses next-Sunday (calendar-week) and is cosmetic only — flagged for a user wording/semantics decision. `npx tsc --noEmit` exit 0; full `vitest run` **287 passing across 18 files** (+10, no regressions). Reviewed against `~/.claude/rules/code-quality.md` (pure decision extracted + tested, thin wrappers, no behaviour change, no premature abstraction — two named predicates that each had a real caller).
 
 ### Phase A — Daily-Run Discipline
 - **A1.** Cron wrapper script — `scripts/cron-run.sh` + `pipeline.schedule: "02:00"` in config.json + `logs/` dir + `.gitignore` entry — `feature/cron-wrapper` (2026-04-18). Lock contention delegated to Node's acquireLock (signal-0 PID check); wrapper propagates pipeline exit code. 99 Vitest tests still green.
