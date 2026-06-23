@@ -8,6 +8,7 @@ import { SignalsPanel } from '@/components/signals-panel';
 import { ErrorLog } from '@/components/error-log';
 import { LastRunPanel } from '@/components/last-run-panel';
 import { RunHealthPanel } from '@/components/run-health';
+import { ApprovalPanel } from '@/components/approval-panel';
 
 export const dynamic = 'force-dynamic';
 
@@ -138,6 +139,11 @@ export default function Dashboard() {
         {/* Errors */}
         <section>
           <ErrorLog errors={data.errors} />
+        </section>
+
+        {/* Auto-Post Approval Gate */}
+        <section>
+          <ApprovalPanel />
         </section>
 
         {/* Video Queue */}
