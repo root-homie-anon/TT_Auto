@@ -9,6 +9,7 @@ import { ErrorLog } from '@/components/error-log';
 import { LastRunPanel } from '@/components/last-run-panel';
 import { RunHealthPanel } from '@/components/run-health';
 import { ApprovalPanel } from '@/components/approval-panel';
+import { DeadLetterPanel } from '@/components/dead-letter-panel';
 
 export const dynamic = 'force-dynamic';
 
@@ -139,6 +140,11 @@ export default function Dashboard() {
         {/* Errors */}
         <section>
           <ErrorLog errors={data.errors} />
+        </section>
+
+        {/* Dead-Letter Queue — exhausted-retry products with operator retry/drop */}
+        <section>
+          <DeadLetterPanel />
         </section>
 
         {/* Auto-Post Approval Gate */}
