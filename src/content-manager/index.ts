@@ -11,6 +11,7 @@ import {
 } from '../shared/state.js';
 import type { QueuedProduct, VideoQueueItem, PostedVideo } from '../shared/types.js';
 import { postsInTrailingWeek, isAtWeeklyLimit } from './posting-window.js';
+import { computeNextPostingTime } from './posting-schedule.js';
 
 function readyDir(productId: string): string {
   const dir = resolve(getProjectRoot(), 'output', 'ready', productId);
@@ -31,38 +32,14 @@ function isAtPostingLimit(): boolean {
 
 function getNextPostingTime(): string {
   const config = loadConfig();
-  const now = new Date();
-
-  // Find the next optimal time that's at least minHoursBetweenPosts after last post
   const posted = readPosted();
-  const lastPost = posted.length > 0
-    ? new Date(posted[posted.length - 1]!.postedAt)
-    : new Date(0);
+  const lastPostAt =
+    posted.length > 0 ? new Date(posted[posted.length - 1]!.postedAt) : null;
 
-  const minGap = config.posting.minHoursBetweenPosts * 60 * 60 * 1000;
-  const earliestNext = new Date(lastPost.getTime() + minGap);
-  const effectiveStart = earliestNext > now ? earliestNext : now;
-
-  // Find next optimal time slot
-  for (let dayOffset = 0; dayOffset <= 2; dayOffset++) {
-    for (const timeStr of config.posting.optimalTimes) {
-      const [hours, minutes] = timeStr.split(':').map(Number);
-      const candidate = new Date(effectiveStart);
-      candidate.setDate(candidate.getDate() + dayOffset);
-      candidate.setHours(hours!, minutes!, 0, 0);
-
-      if (candidate > effectiveStart) {
-        return candidate.toISOString();
-      }
-    }
-  }
-
-  // Fallback: tomorrow at first optimal time
-  const fallback = new Date(effectiveStart);
-  fallback.setDate(fallback.getDate() + 1);
-  const [h, m] = (config.posting.optimalTimes[0] ?? '07:00').split(':').map(Number);
-  fallback.setHours(h!, m!, 0, 0);
-  return fallback.toISOString();
+  return computeNextPostingTime(lastPostAt, new Date(), {
+    minHoursBetweenPosts: config.posting.minHoursBetweenPosts,
+    optimalTimes: config.posting.optimalTimes,
+  });
 }
 
 export function buildPostingPackage(product: QueuedProduct, videoPath: string): VideoQueueItem | null {
