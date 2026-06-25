@@ -12,6 +12,7 @@ import {
 import type { QueuedProduct, VideoQueueItem, PostedVideo } from '../shared/types.js';
 import { postsInTrailingWeek, isAtWeeklyLimit } from './posting-window.js';
 import { computeNextPostingTime } from './posting-schedule.js';
+import { buildHashtags, buildCaption, buildPostingNotes } from './posting-package.js';
 
 function readyDir(productId: string): string {
   const dir = resolve(getProjectRoot(), 'output', 'ready', productId);
@@ -66,21 +67,12 @@ export function buildPostingPackage(product: QueuedProduct, videoPath: string): 
   copyFileSync(videoPath, destVideo);
 
   // Generate caption
-  const hashtags = [
-    '#tiktokshop',
-    '#healthiswealth',
-    `#${product.category.replace(/-/g, '')}`,
-    '#healthfinds',
-    '#tiktokmademebuyit',
-    '#wellness',
-  ];
+  const hashtags = buildHashtags(product.category);
 
   const config = loadConfig();
   const hasAffiliateAccess = !config.channel.pilotProgramActive;
 
-  const caption = hasAffiliateAccess
-    ? `${product.productName}\n\n🔗 Link in bio or search TikTok Shop\n\n${hashtags.join(' ')}`
-    : `${product.productName}\n\n${hashtags.join(' ')}`;
+  const caption = buildCaption(product.productName, hashtags, hasAffiliateAccess);
 
   // Write caption file
   writeFileSync(resolve(dir, 'caption.txt'), caption, 'utf-8');
@@ -90,19 +82,14 @@ export function buildPostingPackage(product: QueuedProduct, videoPath: string): 
 
   // Write posting notes
   const suggestedTime = getNextPostingTime();
-  const notes = [
-    `Product: ${product.productName}`,
-    `Category: ${product.category}`,
-    `Score: ${product.score}`,
-    `Suggested post time: ${new Date(suggestedTime).toLocaleString()}`,
-    `Shop performance: ${product.shopPerformanceScore}%`,
-    '',
-    'Posting checklist:',
-    ...(hasAffiliateAccess ? ['- [ ] Add TikTok Shop product link'] : ['- [ ] NO affiliate link (pilot phase — building subscribers)']),
-    '- [ ] Verify video plays correctly',
-    '- [ ] Copy caption from caption.txt',
-    '- [ ] Post at suggested time for best reach',
-  ].join('\n');
+  const notes = buildPostingNotes({
+    productName: product.productName,
+    category: product.category,
+    score: product.score,
+    shopPerformanceScore: product.shopPerformanceScore,
+    suggestedPostTimeLabel: new Date(suggestedTime).toLocaleString(),
+    hasAffiliateAccess,
+  });
   writeFileSync(resolve(dir, 'posting-notes.txt'), notes, 'utf-8');
 
   const item: VideoQueueItem = {
