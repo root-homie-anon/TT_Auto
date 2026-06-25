@@ -11,24 +11,11 @@ import type {
   AnalystSignals,
   ProductCategory,
 } from '../shared/types.js';
-
-interface VideoMetrics {
-  engagementRate: number;
-  clickThroughRate: number;
-  conversionRate: number;
-  revenuePerView: number;
-}
-
-function calculateMetrics(perf: VideoPerformance): VideoMetrics {
-  const views = perf.views || 1; // avoid division by zero
-
-  return {
-    engagementRate: (perf.likes + perf.comments + perf.shares) / views,
-    clickThroughRate: perf.clicks / views,
-    conversionRate: perf.clicks > 0 ? perf.conversions / perf.clicks : 0,
-    revenuePerView: perf.commissionEarned / views,
-  };
-}
+import {
+  calculateMetrics,
+  inferCategory,
+  classifyCategoriesByEngagement,
+} from './metrics.js';
 
 export function updatePerformance(
   productId: string,
@@ -120,20 +107,7 @@ export function generateSignals(): AnalystSignals {
 
   for (const video of withData) {
     const metrics = calculateMetrics(video.performance);
-    // Simple category inference from product name
-    const name = video.productName.toLowerCase();
-    let category: ProductCategory = 'general-health';
-    if (name.match(/vitamin|supplement|collagen|protein|probiotic|magnesium/)) {
-      category = 'supplements';
-    } else if (name.match(/band|tracker|mat|roller|kettlebell|grip/)) {
-      category = 'fitness-tools';
-    } else if (name.match(/massag|compress|brace|tens|stretch|posture/)) {
-      category = 'recovery';
-    } else if (name.match(/sleep|melatonin|blanket|mask|noise|pillow/)) {
-      category = 'sleep-wellness';
-    } else if (name.match(/weight|fat|meal|scale|waist|fiber|detox/)) {
-      category = 'weight-management';
-    }
+    const category = inferCategory(video.productName);
 
     const existing = categoryPerformance.get(category) ?? { totalEngagement: 0, count: 0 };
     existing.totalEngagement += metrics.engagementRate;
@@ -142,22 +116,14 @@ export function generateSignals(): AnalystSignals {
   }
 
   // Find high and low performing categories
-  const categoryScores = [...categoryPerformance.entries()]
-    .map(([cat, data]) => ({
-      category: cat as ProductCategory,
-      avgEngagement: data.totalEngagement / data.count,
-    }))
-    .sort((a, b) => b.avgEngagement - a.avgEngagement);
+  const categoryScores = [...categoryPerformance.entries()].map(([cat, data]) => ({
+    category: cat as ProductCategory,
+    avgEngagement: data.totalEngagement / data.count,
+  }));
 
-  if (categoryScores.length > 0) {
-    const median = categoryScores[Math.floor(categoryScores.length / 2)]!.avgEngagement;
-    signals.highPerformingCategories = categoryScores
-      .filter((c) => c.avgEngagement > median * 1.2)
-      .map((c) => c.category);
-    signals.avoidCategories = categoryScores
-      .filter((c) => c.avgEngagement < median * 0.5)
-      .map((c) => c.category);
-  }
+  const { highPerforming, avoid } = classifyCategoriesByEngagement(categoryScores);
+  signals.highPerformingCategories = highPerforming;
+  signals.avoidCategories = avoid;
 
   // Revenue threshold
   const revenues = withData.map((v) => v.performance.commissionEarned).sort((a, b) => a - b);
