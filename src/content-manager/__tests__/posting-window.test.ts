@@ -4,6 +4,7 @@ import {
   WEEK_WINDOW_DAYS,
   postsInTrailingWeek,
   isAtWeeklyLimit,
+  nextSlotFreesAt,
 } from '../posting-window.js';
 
 const NOW = new Date('2026-06-17T12:00:00.000Z');
@@ -74,5 +75,35 @@ describe('isAtWeeklyLimit', () => {
 
   it('is not at limit with zero posts', () => {
     expect(isAtWeeklyLimit(0, 5)).toBe(false);
+  });
+});
+
+describe('nextSlotFreesAt', () => {
+  it('returns null when no posts are counting', () => {
+    expect(nextSlotFreesAt([])).toBeNull();
+  });
+
+  it('frees seven days after a single post', () => {
+    const post = postedDaysAgo(2);
+    const expected = new Date(post.postedAt);
+    expected.setDate(expected.getDate() + WEEK_WINDOW_DAYS);
+    expect(nextSlotFreesAt([post])).toEqual(expected);
+  });
+
+  it('keys off the oldest post in the window, not the newest', () => {
+    const oldest = postedDaysAgo(6, 'oldest');
+    const expected = new Date(oldest.postedAt);
+    expected.setDate(expected.getDate() + WEEK_WINDOW_DAYS);
+    const frees = nextSlotFreesAt([postedDaysAgo(1, 'newest'), oldest, postedDaysAgo(3, 'mid')]);
+    expect(frees).toEqual(expected);
+  });
+
+  it('frees within the next day when the oldest post is nearly seven days old', () => {
+    // Oldest post is 6 days old at NOW, so its slot frees ~1 day out — never a full week.
+    const frees = nextSlotFreesAt([postedDaysAgo(6)]);
+    const oneDayOut = new Date(NOW);
+    oneDayOut.setDate(oneDayOut.getDate() + 2);
+    expect(frees!.getTime()).toBeLessThan(oneDayOut.getTime());
+    expect(frees!.getTime()).toBeGreaterThan(NOW.getTime());
   });
 });

@@ -8,10 +8,9 @@ import type { PostedVideo } from '../shared/types.js';
  * **Semantics (resolves OQ3 / TD4):** the limit is enforced over a *rolling
  * trailing 7-day window* — a video counts against the cap until exactly 7×24h
  * after it was posted, then drops off. This is NOT a calendar week (Sun→Sat):
- * a post made last Tuesday still counts this Tuesday. The "Limit resets" line
- * in `getDailyBriefing` is computed against the next Sunday and is cosmetic
- * copy only — it does not drive enforcement, and the two can disagree near a
- * week boundary. Enforcement is the rolling window defined here.
+ * a post made last Tuesday still counts this Tuesday. The "Next slot frees"
+ * line in `getDailyBriefing` is computed by {@link nextSlotFreesAt} against the
+ * same rolling window, so display and enforcement now agree at the boundary.
  */
 
 export const WEEK_WINDOW_DAYS = 7;
@@ -34,4 +33,26 @@ export function postsInTrailingWeek(posted: PostedVideo[], now: Date): PostedVid
  */
 export function isAtWeeklyLimit(postsThisWeek: number, maxPerWeek: number): boolean {
   return postsThisWeek >= maxPerWeek;
+}
+
+/**
+ * The instant the weekly cap next frees a slot under rolling-window enforcement:
+ * exactly {@link WEEK_WINDOW_DAYS} after the *oldest* post currently inside the
+ * trailing window — the first one to roll off. That is precisely the moment
+ * {@link postsInTrailingWeek} drops below the cap.
+ *
+ * `postsThisWeek` is expected to be the already-windowed set (the output of
+ * {@link postsInTrailingWeek}). Returns `null` for an empty set — no posts are
+ * counting, so there is nothing to free.
+ */
+export function nextSlotFreesAt(postsThisWeek: PostedVideo[]): Date | null {
+  if (postsThisWeek.length === 0) {
+    return null;
+  }
+  const oldest = postsThisWeek.reduce((min, p) =>
+    new Date(p.postedAt) < new Date(min.postedAt) ? p : min,
+  );
+  const frees = new Date(oldest.postedAt);
+  frees.setDate(frees.getDate() + WEEK_WINDOW_DAYS);
+  return frees;
 }

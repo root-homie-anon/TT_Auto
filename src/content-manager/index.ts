@@ -10,7 +10,7 @@ import {
   writePosted,
 } from '../shared/state.js';
 import type { QueuedProduct, VideoQueueItem, PostedVideo } from '../shared/types.js';
-import { postsInTrailingWeek, isAtWeeklyLimit } from './posting-window.js';
+import { postsInTrailingWeek, isAtWeeklyLimit, nextSlotFreesAt } from './posting-window.js';
 import { computeNextPostingTime } from './posting-schedule.js';
 import { buildHashtags, buildCaption, buildPostingNotes } from './posting-package.js';
 
@@ -184,10 +184,11 @@ export function getDailyBriefing(): string {
     lines.push(`Suggested time: ${new Date(next.suggestedPostTime).toLocaleString()}`);
   }
 
-  if (remaining === 0) {
-    const resetDate = new Date();
-    resetDate.setDate(resetDate.getDate() + (7 - resetDate.getDay()));
-    lines.push(`Limit resets: ${resetDate.toLocaleDateString()}`);
+  if (remaining <= 0) {
+    const frees = nextSlotFreesAt(postsThisWeek);
+    if (frees) {
+      lines.push(`Next slot frees: ${frees.toLocaleString()}`);
+    }
   }
 
   return lines.join('\n');
