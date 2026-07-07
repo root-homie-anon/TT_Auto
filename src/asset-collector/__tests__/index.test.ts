@@ -1,0 +1,357 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { QueuedProduct } from '../../shared/types.js';
+import type { SCProductDetailResponse } from '../../shared/scrape-creators-client.js';
+
+// ---------------------------------------------------------------------------
+// Boundary mocks — config (project root), the ScrapeCreators HTTP client, state
+// persistence, fs writes, and global fetch. The pure collaborators
+// (getDetailImageUrl + the in-module extractReviews/extractBenefits/extractSpecs
+// helpers) are kept REAL so the manifest is built against genuine parsing.
+// ---------------------------------------------------------------------------
+
+const {
+  mockGetProductDetails,
+  mockReadProductQueue,
+  mockWriteProductQueue,
+  mockAppendError,
+  mockReadErrors,
+  mockWriteFileSync,
+  mockMkdirSync,
+  mockExistsSync,
+} = vi.hoisted(() => ({
+  mockGetProductDetails: vi.fn(),
+  mockReadProductQueue: vi.fn(),
+  mockWriteProductQueue: vi.fn(),
+  mockAppendError: vi.fn(),
+  mockReadErrors: vi.fn(),
+  mockWriteFileSync: vi.fn(),
+  mockMkdirSync: vi.fn(),
+  mockExistsSync: vi.fn(),
+}));
+
+vi.mock('../../shared/config.js', () => ({
+  getProjectRoot: () => '/tmp/tt-auto-test',
+}));
+
+// Keep getDetailImageUrl real; only replace the network-touching client class.
+vi.mock('../../shared/scrape-creators-client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../shared/scrape-creators-client.js')>();
+  return {
+    ...actual,
+    ScrapeCreatorsClient: class {
+      getProductDetails = mockGetProductDetails;
+    },
+  };
+});
+
+vi.mock('../../shared/state.js', () => ({
+  readProductQueue: mockReadProductQueue,
+  writeProductQueue: mockWriteProductQueue,
+  appendError: mockAppendError,
+  readErrors: mockReadErrors,
+}));
+
+// Mock only the three fs entry points the module writes through; keep the rest real.
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    writeFileSync: mockWriteFileSync,
+    mkdirSync: mockMkdirSync,
+    existsSync: mockExistsSync,
+  };
+});
+
+import { collectAssets, collectAllAssets } from '../index.js';
+
+// ---------------------------------------------------------------------------
+// Factories
+// ---------------------------------------------------------------------------
+
+function makeProduct(overrides: Partial<QueuedProduct> = {}): QueuedProduct {
+  return {
+    id: 'q-1',
+    productName: 'Sleep Support Melatonin',
+    productUrl: 'https://tiktokshop.com/product/sleep-1',
+    tiktokShopId: 'shop-1',
+    category: 'sleep-wellness',
+    commissionRate: null,
+    shopPerformanceScore: 95,
+    score: 80,
+    scoreBreakdown: { salesVelocity: 70, shopPerformance: 95, videoEngagement: 0, assetAvailability: 50 },
+    researchedAt: '2026-07-01T00:00:00.000Z',
+    status: 'queued',
+    soldCount: 5000,
+    price: '$9.99',
+    rating: 4.8,
+    reviewCount: 150,
+    sellerName: 'HealthShop',
+    imageUrl: 'https://img/existing.jpg',
+    ...overrides,
+  };
+}
+
+function makeImages(count: number) {
+  return Array.from({ length: count }, (_, i) => ({
+    height: 800,
+    width: 800,
+    url_list: [`https://example.com/img${i}.jpg`],
+  }));
+}
+
+function makeDetails(overrides: Partial<SCProductDetailResponse> = {}): SCProductDetailResponse {
+  return {
+    success: true,
+    product_id: 'shop-1',
+    seller_id: 'seller-001',
+    seller: { seller_id: 'seller-001', name: 'HealthShop' },
+    product_base: {
+      title: 'Sleep Support Melatonin 500mg 60 Capsules',
+      images: makeImages(5),
+      desc_video: { video_infos: [{ main_url: 'https://example.com/product-video.mp4' }] },
+    },
+    skus: [
+      {
+        sku_id: 'sku-1',
+        stock: 100,
+        price: {
+          original_price: '24.99',
+          real_price: '19.99',
+          currency: 'USD',
+          currency_symbol: '$',
+        },
+      },
+    ],
+    product_detail_review: {
+      product_rating: 4.8,
+      review_count: 150,
+      review_items: [
+        {
+          review: { review_id: 'r1', rating: 5, display_text: 'This works great for my sleep quality' },
+          user: { nick_name: 'Alex' },
+        },
+        {
+          review: { review_id: 'r2', rating: 2, display_text: 'Did not help me at all sadly' },
+          user: { nick_name: 'Sam' },
+        },
+      ],
+    },
+    related_videos: [],
+    ...overrides,
+  } as SCProductDetailResponse;
+}
+
+/** The queue array from the most recent writeProductQueue(...) call. */
+function lastWrittenQueue(): QueuedProduct[] {
+  const call = mockWriteProductQueue.mock.calls.at(-1);
+  if (!call) throw new Error('writeProductQueue was never called');
+  return call[0] as QueuedProduct[];
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  mockExistsSync.mockReturnValue(true); // dirs "exist" → no mkdir needed
+  mockReadErrors.mockReturnValue([]);
+  mockGetProductDetails.mockResolvedValue(makeDetails());
+  // Default fetch: a successful binary download.
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) })),
+  );
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+// ---------------------------------------------------------------------------
+// collectAssets — detail fetch failures
+// ---------------------------------------------------------------------------
+
+describe('collectAssets — detail fetch', () => {
+  it('returns null and logs a productId-tagged error when the detail fetch throws', async () => {
+    mockGetProductDetails.mockRejectedValue(new Error('detail 500'));
+    const result = await collectAssets(makeProduct());
+    expect(result).toBeNull();
+    expect(mockAppendError).toHaveBeenCalledWith(
+      expect.objectContaining({ agent: 'asset-collector', productId: 'shop-1' }),
+    );
+  });
+
+  it('returns null when the API responds success: false', async () => {
+    mockGetProductDetails.mockResolvedValue(makeDetails({ success: false }));
+    const result = await collectAssets(makeProduct());
+    expect(result).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// collectAssets — image gate
+// ---------------------------------------------------------------------------
+
+describe('collectAssets — image gate', () => {
+  it('returns null and logs an insufficient-images error when fewer than 3 images exist', async () => {
+    mockGetProductDetails.mockResolvedValue(
+      makeDetails({
+        product_base: { title: 'Sleep Support Melatonin', images: makeImages(2) },
+      } as Partial<SCProductDetailResponse>),
+    );
+    const result = await collectAssets(makeProduct());
+    expect(result).toBeNull();
+    expect(mockAppendError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('Insufficient images') }),
+    );
+  });
+
+  it('returns null without an error when downloads leave fewer than 3 saved images', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false })));
+    const result = await collectAssets(makeProduct());
+    expect(result).toBeNull();
+    expect(mockAppendError).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// collectAssets — happy path + manifest shape
+// ---------------------------------------------------------------------------
+
+describe('collectAssets — manifest', () => {
+  it('returns a manifest keyed to the product tiktokShopId', async () => {
+    const result = await collectAssets(makeProduct());
+    expect(result?.productId).toBe('shop-1');
+  });
+
+  it('writes the manifest to a meta.json path', async () => {
+    await collectAssets(makeProduct());
+    const wroteMeta = mockWriteFileSync.mock.calls.some((c) => String(c[0]).endsWith('meta.json'));
+    expect(wroteMeta).toBe(true);
+  });
+
+  it('saves all downloaded images into the manifest', async () => {
+    const result = await collectAssets(makeProduct());
+    expect(result?.images).toHaveLength(5);
+  });
+
+  it('sets hasVideo true and a video path when a product video downloads', async () => {
+    const result = await collectAssets(makeProduct());
+    expect(result?.hasVideo).toBe(true);
+  });
+
+  it('sets hasVideo false when the product has no desc_video', async () => {
+    mockGetProductDetails.mockResolvedValue(
+      makeDetails({
+        product_base: { title: 'Sleep Support Melatonin 500mg 60 Capsules', images: makeImages(5) },
+      } as Partial<SCProductDetailResponse>),
+    );
+    const result = await collectAssets(makeProduct());
+    expect(result?.hasVideo).toBe(false);
+  });
+
+  it('derives price from the first SKU when present', async () => {
+    const result = await collectAssets(makeProduct());
+    expect(result?.price).toBe('$19.99');
+  });
+
+  it('falls back to the product price when no SKU price exists', async () => {
+    mockGetProductDetails.mockResolvedValue(
+      makeDetails({ skus: undefined } as Partial<SCProductDetailResponse>),
+    );
+    const result = await collectAssets(makeProduct({ price: '$9.99' }));
+    expect(result?.price).toBe('$9.99');
+  });
+
+  it('keeps only reviews rated 4+ in topReviews (real extractReviews)', async () => {
+    const result = await collectAssets(makeProduct());
+    expect(result?.topReviews).toHaveLength(1);
+  });
+
+  it('extracts title-derived benefit keywords (real extractBenefits)', async () => {
+    const result = await collectAssets(makeProduct());
+    expect(result?.keyBenefits).toContain('sleep');
+  });
+
+  it('caps assetQualityScore at 100', async () => {
+    const result = await collectAssets(makeProduct());
+    expect(result?.assetQualityScore).toBeLessThanOrEqual(100);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// collectAllAssets — queue orchestration
+// ---------------------------------------------------------------------------
+
+describe('collectAllAssets — orchestration', () => {
+  it('returns early without fetching when no products are queued', async () => {
+    mockReadProductQueue.mockReturnValue([]);
+    await collectAllAssets();
+    expect(mockGetProductDetails).not.toHaveBeenCalled();
+    expect(mockWriteProductQueue).not.toHaveBeenCalled();
+  });
+
+  it('skips products whose status is not "queued"', async () => {
+    mockReadProductQueue.mockReturnValue([makeProduct({ status: 'assets_ready' })]);
+    await collectAllAssets();
+    expect(mockGetProductDetails).not.toHaveBeenCalled();
+  });
+
+  it('marks a product assets_ready after a successful collection', async () => {
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await collectAllAssets();
+    expect(lastWrittenQueue()[0]?.status).toBe('assets_ready');
+  });
+
+  it('marks a product assets_failed with an incremented fail attempt on failure', async () => {
+    mockGetProductDetails.mockResolvedValue(
+      makeDetails({
+        product_base: { title: 'Sleep Support Melatonin', images: makeImages(2) },
+      } as Partial<SCProductDetailResponse>),
+    );
+    mockReadErrors.mockReturnValue([
+      {
+        timestamp: '2026-07-07T00:00:00.000Z',
+        agent: 'asset-collector',
+        message: 'Insufficient images: 2/3',
+        productId: 'shop-1',
+      },
+    ]);
+    mockReadProductQueue.mockReturnValue([
+      makeProduct({
+        failHistory: [
+          { status: 'assets_failed', error: 'prior', timestamp: '2026-07-06T00:00:00.000Z', attempt: 1 },
+        ],
+      }),
+    ]);
+    await collectAllAssets();
+    const failed = lastWrittenQueue()[0]!;
+    expect(failed.status).toBe('assets_failed');
+    expect(failed.failHistory?.at(-1)?.attempt).toBe(2);
+  });
+
+  it('carries the latest asset-collector error message into the fail record', async () => {
+    mockGetProductDetails.mockResolvedValue(
+      makeDetails({
+        product_base: { title: 'Sleep Support Melatonin', images: makeImages(2) },
+      } as Partial<SCProductDetailResponse>),
+    );
+    mockReadErrors.mockReturnValue([
+      {
+        timestamp: '2026-07-07T00:00:00.000Z',
+        agent: 'asset-collector',
+        message: 'Insufficient images: 2/3',
+        productId: 'shop-1',
+      },
+    ]);
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await collectAllAssets();
+    expect(lastWrittenQueue()[0]?.failHistory?.at(-1)?.error).toBe('Insufficient images: 2/3');
+  });
+
+  it('does not write the queue when the product is gone from the re-read queue', async () => {
+    mockReadProductQueue.mockReturnValueOnce([makeProduct()]).mockReturnValue([]);
+    await collectAllAssets();
+    expect(mockWriteProductQueue).not.toHaveBeenCalled();
+  });
+});
