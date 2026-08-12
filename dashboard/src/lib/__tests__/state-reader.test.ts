@@ -205,3 +205,35 @@ describe('getAllState — liveRunning lockfile probe', () => {
     expect(getAllState().liveRunning).toBe(false);
   });
 });
+
+/**
+ * TD3 regression guard — the dashboard reads config.json per request.
+ *
+ * `getAllState()` re-reads config.json on every call and the pipeline route is
+ * force-dynamic, so an edit is visible on the next refresh without restarting
+ * the dev server. Hoisting the read to module scope would repeal that silently,
+ * which is exactly what TD3 assumed had already happened.
+ */
+describe('getAllState — config hot-reload contract', () => {
+  it('reflects a config.json edit on the next call', () => {
+    set('config.json', { channel: { maxVideosPerWeek: 5 } });
+    expect(getAllState().config).toEqual({ channel: { maxVideosPerWeek: 5 } });
+
+    set('config.json', { channel: { maxVideosPerWeek: 9 } });
+    expect(getAllState().config).toEqual({ channel: { maxVideosPerWeek: 9 } });
+  });
+
+  it('picks up a config.json that appears after the first call', () => {
+    expect(getAllState().config).toEqual({});
+    set('config.json', { features: { autoPost: true } });
+    expect(getAllState().config).toEqual({ features: { autoPost: true } });
+  });
+
+  it('falls back to an empty config rather than serving the previous one when the file goes malformed', () => {
+    set('config.json', { features: { autoPost: true } });
+    expect(getAllState().config).toEqual({ features: { autoPost: true } });
+
+    set('config.json', '{ not json');
+    expect(getAllState().config).toEqual({});
+  });
+});

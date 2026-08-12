@@ -52,7 +52,7 @@ const REAL_CONFIG = JSON.stringify({
   features: { autoPost: false, multiChannel: false, analystFeedbackLoop: true },
 });
 
-import { validateEnvironment, ConfigValidationError } from '../config.js';
+import { validateEnvironment, loadConfig, ConfigValidationError } from '../config.js';
 
 describe('validateEnvironment', () => {
   const originalEnv = process.env;
@@ -148,5 +148,66 @@ describe('validateEnvironment', () => {
     }
     expect(caught).toBeInstanceOf(ConfigValidationError);
     expect((caught as ConfigValidationError).name).toBe('ConfigValidationError');
+  });
+});
+
+/**
+ * TD3 regression guard — config is hot, not startup-cached.
+ *
+ * `loadConfig()` reads and parses `config.json` on every call, and every
+ * consumer in `src/` calls it at use time rather than holding a module-level
+ * copy. That is what lets a `config.json` edit take effect without a restart.
+ * A module-level cache added here for "performance" would silently repeal it,
+ * so the contract is pinned rather than left as a property of the current
+ * three-line implementation.
+ */
+describe('loadConfig — hot-reload contract', () => {
+  beforeEach(() => {
+    mockReadFileSync.mockReturnValue(REAL_CONFIG);
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('reads config.json from disk on every call', () => {
+    loadConfig();
+    loadConfig();
+    loadConfig();
+    expect(mockReadFileSync).toHaveBeenCalledTimes(3);
+  });
+
+  it('returns the edited value on the next call after config.json changes', () => {
+    expect(loadConfig().channel.maxVideosPerWeek).toBe(5);
+
+    const edited = JSON.parse(REAL_CONFIG) as { channel: { maxVideosPerWeek: number } };
+    edited.channel.maxVideosPerWeek = 9;
+    mockReadFileSync.mockReturnValue(JSON.stringify(edited));
+
+    expect(loadConfig().channel.maxVideosPerWeek).toBe(9);
+  });
+
+  it('picks up a flipped feature flag without a restart', () => {
+    expect(loadConfig().features.autoPost).toBe(false);
+
+    const edited = JSON.parse(REAL_CONFIG) as { features: { autoPost: boolean } };
+    edited.features.autoPost = true;
+    mockReadFileSync.mockReturnValue(JSON.stringify(edited));
+
+    expect(loadConfig().features.autoPost).toBe(true);
+  });
+
+  it('hands each caller its own object, so one consumer cannot mutate another’s config', () => {
+    const first = loadConfig();
+    first.channel.maxVideosPerWeek = 99;
+    expect(loadConfig().channel.maxVideosPerWeek).toBe(5);
+  });
+
+  it('propagates a read failure rather than serving a stale copy', () => {
+    loadConfig();
+    mockReadFileSync.mockImplementation(() => {
+      throw new Error('ENOENT: no such file or directory');
+    });
+    expect(() => loadConfig()).toThrow('ENOENT');
   });
 });
