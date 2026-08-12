@@ -239,8 +239,15 @@ resurrect.
 
 One commit per step, in order:
 
-- **D3a.** `provider.ts` — interface + `VideoFailure` + `selectGenerator` +
-  `shouldSampleAlternate`, pure, fully tested. No consumers yet.
+- **D3a.** ✅ **SHIPPED 2026-08-12.** `provider.ts` — interface + `VideoFailure` +
+  `selectGenerator` + `shouldSampleAlternate` (+ `shouldFallback`, the §5 table
+  as code), pure, 24 tests, no consumers. Three deviations from the sketch
+  above, all deliberate: the result type is **`GenerationResult`** (`VideoResult`
+  is already the manifest record in `shared/types.ts`); `voiceoverPath` is
+  `string | null`, matching the real `AssemblyInput` this request shape is
+  defined as; and an unknown **fallback** slug hard-fails too, not just the
+  primary, because a typo'd fallback silently reading as "no fallback" is the
+  same failure §6 rejects.
 - **D3b.** `SlideshowGenerator` — wraps the existing `assembleVideo` /
   `checkFfmpeg` behind the interface. Pure refactor; `produceVideo` still calls
   it directly. Suite must stay green with zero test changes.
