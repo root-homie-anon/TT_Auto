@@ -1,12 +1,58 @@
 import { readFileSync, existsSync, mkdirSync } from 'fs';
 import { resolve } from 'path';
-import { getProjectRoot } from '../shared/config.js';
+import { getProjectRoot, loadConfig } from '../shared/config.js';
 import { readProductQueue, writeProductQueue, appendError } from '../shared/state.js';
 import { generateVoiceover } from './tts.js';
-import { assembleVideo, checkFfmpeg } from './assembler.js';
-import type { QueuedProduct, AssetManifest, ProductScript, VideoResult, FailRecord } from '../shared/types.js';
+import { createSlideshowGenerator } from './slideshow-generator.js';
+import {
+  selectGenerator,
+  shouldFallback,
+  type GeneratorSelection,
+  type VideoGenerator,
+  type VideoRequest,
+} from './provider.js';
+import { isGenerationMethod } from '../shared/types.js';
+import type {
+  QueuedProduct,
+  AssetManifest,
+  ProductScript,
+  VideoResult,
+  FailRecord,
+  GenerationMethod,
+} from '../shared/types.js';
 
 const MIN_IMAGES = 2;
+
+/**
+ * Every generator the pipeline knows about (D3c). One entry today; the
+ * generative provider joins it at D3e without any change to the call sites
+ * below — that is the whole point of the seam.
+ */
+export function buildGeneratorRegistry(): readonly VideoGenerator[] {
+  return [createSlideshowGenerator()];
+}
+
+/**
+ * Resolve `config.video.primaryGenerator` / `.fallbackGenerator` against the
+ * registry. Throws on an unknown slug — see `selectGenerator`.
+ *
+ * Also asserts every registered slug is a manifest-recordable
+ * {@link GenerationMethod}. That check belongs here, before a single frame is
+ * encoded: the alternative is discovering the drift after a successful render,
+ * with a finished file on disk and nowhere valid to record it.
+ */
+export function resolveGeneratorSelection(): GeneratorSelection {
+  const registry = buildGeneratorRegistry();
+  for (const generator of registry) {
+    if (!isGenerationMethod(generator.name)) {
+      throw new Error(
+        `Generator "${generator.name}" is registered but is not a GenerationMethod. ` +
+          `Add it to GENERATION_METHODS in shared/types.ts.`,
+      );
+    }
+  }
+  return selectGenerator(loadConfig().video, registry);
+}
 
 function validateInputs(manifest: AssetManifest, script: ProductScript): string | null {
   const existingImages = manifest.images.filter((img) => existsSync(img));
@@ -43,10 +89,41 @@ function loadScript(productId: string): ProductScript | null {
   return JSON.parse(readFileSync(path, 'utf-8')) as ProductScript;
 }
 
+/**
+ * Run the request through the selected generator, falling back at most one hop.
+ *
+ * Only `unavailable` and `timeout` fall back (`shouldFallback`) — a `rejected`
+ * result is the provider refusing this content, and routing around it publishes
+ * exactly what was refused. Single-hop by design: retry is the sweep's job, so a
+ * failed fallback ends the attempt rather than walking the registry.
+ */
+async function generateWith(
+  selection: GeneratorSelection,
+  request: VideoRequest,
+): Promise<{ ok: boolean; producedBy: string }> {
+  const primary = await selection.primary.generate(request);
+  if (primary.ok) return { ok: true, producedBy: primary.producedBy };
+
+  const failure = primary.failure ?? { kind: 'error' as const };
+  if (!selection.fallback || !shouldFallback(failure)) {
+    console.error(
+      `[video-producer] ${selection.primary.name} failed (${failure.kind}) — not falling back`,
+    );
+    return { ok: false, producedBy: primary.producedBy };
+  }
+
+  console.log(
+    `[video-producer] ${selection.primary.name} failed (${failure.kind}) — falling back to ${selection.fallback.name}`,
+  );
+  const fallback = await selection.fallback.generate(request);
+  return { ok: fallback.ok, producedBy: fallback.producedBy };
+}
+
 export async function produceVideo(
   product: QueuedProduct,
   script: ProductScript,
   manifest: AssetManifest,
+  selection: GeneratorSelection = resolveGeneratorSelection(),
 ): Promise<VideoResult | null> {
   console.log(`[video-producer] Producing video for: ${product.productName.slice(0, 60)}`);
 
@@ -76,8 +153,10 @@ export async function produceVideo(
     }
   }
 
-  // Assemble video from images + script overlays
-  const assembleOk = await assembleVideo({
+  // Generate through the selected provider (D3c) rather than calling the
+  // assembler directly.
+  const generated = await generateWith(selection, {
+    productId: product.tiktokShopId,
     images: manifest.images,
     voiceoverPath,
     hookText: script.hook.text,
@@ -88,7 +167,7 @@ export async function produceVideo(
     totalDuration: script.durationTargetSeconds,
   });
 
-  if (!assembleOk) {
+  if (!generated.ok) {
     console.error(`[video-producer] Assembly failed for ${product.tiktokShopId}`);
     appendError({
       timestamp: new Date().toISOString(),
@@ -105,7 +184,11 @@ export async function produceVideo(
     thumbnailPath,
     durationSeconds: script.durationTargetSeconds,
     format: script.format,
-    generationMethod: 'ffmpeg-slideshow',
+    // Whoever actually produced the file, which on a fallback is not the
+    // generator that was asked first. The cast is safe because
+    // `resolveGeneratorSelection` rejects any registry slug that is not a
+    // GenerationMethod before generation begins.
+    generationMethod: generated.producedBy as GenerationMethod,
     producedAt: new Date().toISOString(),
   };
 
@@ -114,16 +197,32 @@ export async function produceVideo(
 }
 
 export async function produceAllVideos(): Promise<number> {
-  // Check ffmpeg availability
-  const ffmpegOk = await checkFfmpeg();
-  if (!ffmpegOk) {
-    console.error('[video-producer] ffmpeg not found — cannot produce videos');
+  const selection = resolveGeneratorSelection();
+
+  // Batch-level readiness, once per run. A primary that is merely unavailable
+  // is not fatal while a fallback can stand in — that is the case this seam
+  // exists for, and it is what lets a machine with no provider credential run
+  // the whole pipeline on the slideshow.
+  const primaryOk = await selection.primary.isAvailable();
+  const fallbackOk = selection.fallback ? await selection.fallback.isAvailable() : false;
+
+  if (!primaryOk && !fallbackOk) {
+    const detail = selection.fallback
+      ? `neither ${selection.primary.name} nor ${selection.fallback.name} is available`
+      : `${selection.primary.name} is not available and no fallback is configured`;
+    console.error(`[video-producer] ${detail} — cannot produce videos`);
     appendError({
       timestamp: new Date().toISOString(),
       agent: 'video-producer',
-      message: 'ffmpeg not installed or not in PATH',
+      message: `No video generator available: ${detail}`,
     });
     return 0;
+  }
+
+  if (!primaryOk) {
+    console.log(
+      `[video-producer] ${selection.primary.name} unavailable this run — ${selection.fallback!.name} will carry the batch`,
+    );
   }
 
   const queue = readProductQueue();
@@ -197,7 +296,7 @@ export async function produceAllVideos(): Promise<number> {
       continue;
     }
 
-    const result = await produceVideo(product, script, manifest);
+    const result = await produceVideo(product, script, manifest, selection);
 
     const currentQueue = readProductQueue();
     const idx = currentQueue.findIndex((p) => p.id === product.id);

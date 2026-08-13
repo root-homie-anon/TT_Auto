@@ -1,8 +1,8 @@
 import { existsSync } from 'fs';
 import { loadConfig } from '../shared/config.js';
+import { resolveGeometry, type VideoGeometry } from './video-geometry.js';
 import type { TextOverlay } from '../shared/types.js';
 
-const RESOLUTION = '1080x1920';
 const FPS = 30;
 
 function getFontDirective(): string {
@@ -12,6 +12,15 @@ function getFontDirective(): string {
     console.error(`[ffmpeg-commands] Font not found at: ${fontPath} — text overlays may fail`);
   }
   return `fontfile=${fontPath}`;
+}
+
+/**
+ * Read at call time, mirroring {@link getFontDirective} — the config is
+ * hot-reloadable (see `shared/config.ts`), so caching the geometry at module
+ * load would pin the first value read for the life of the process.
+ */
+function getGeometry(): VideoGeometry {
+  return resolveGeometry(loadConfig().video);
 }
 
 function escapeFilterText(text: string): string {
@@ -33,6 +42,7 @@ export function buildSlideshowInputArgs(images: string[], secondsPerImage: numbe
 
 export function buildZoompanFilter(imageCount: number, secondsPerImage: number): string {
   const frames = secondsPerImage * FPS;
+  const { resolution, sourceScale } = getGeometry();
   const filters: string[] = [];
 
   for (let i = 0; i < imageCount; i++) {
@@ -40,11 +50,11 @@ export function buildZoompanFilter(imageCount: number, secondsPerImage: number):
     const isZoom = i % 2 === 0;
     if (isZoom) {
       filters.push(
-        `[${i}:v]scale=1920x3413,zoompan=z='min(zoom+0.0015,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${RESOLUTION}:fps=${FPS}[v${i}]`,
+        `[${i}:v]scale=${sourceScale},zoompan=z='min(zoom+0.0015,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${resolution}:fps=${FPS}[v${i}]`,
       );
     } else {
       filters.push(
-        `[${i}:v]scale=1920x3413,zoompan=z='1.2':x='if(eq(on,1),0,x+2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${RESOLUTION}:fps=${FPS}[v${i}]`,
+        `[${i}:v]scale=${sourceScale},zoompan=z='1.2':x='if(eq(on,1),0,x+2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${resolution}:fps=${FPS}[v${i}]`,
       );
     }
   }

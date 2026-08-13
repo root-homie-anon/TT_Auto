@@ -17,6 +17,7 @@ import type {
 
 const {
   mockGetProjectRoot,
+  mockLoadConfig,
   mockReadProductQueue,
   mockWriteProductQueue,
   mockAppendError,
@@ -28,6 +29,17 @@ const {
   mockMkdirSync,
 } = vi.hoisted(() => ({
   mockGetProjectRoot: vi.fn(() => '/tmp/tt-auto-test'),
+  // The slideshow is both primary and fallback-less by default, so every
+  // pre-D3c test keeps routing to the mocked assembler exactly as before.
+  mockLoadConfig: vi.fn(() => ({
+    video: {
+      primaryGenerator: 'ffmpeg-slideshow',
+      fallbackGenerator: '',
+      targetResolution: '1080x1920',
+      targetAspectRatio: '9:16',
+      fontPath: '/font.ttf',
+    },
+  })),
   mockReadProductQueue: vi.fn(),
   mockWriteProductQueue: vi.fn(),
   mockAppendError: vi.fn(),
@@ -41,6 +53,7 @@ const {
 
 vi.mock('../../shared/config.js', () => ({
   getProjectRoot: mockGetProjectRoot,
+  loadConfig: mockLoadConfig,
 }));
 
 vi.mock('../../shared/state.js', () => ({
@@ -69,7 +82,14 @@ vi.mock('fs', async (importOriginal) => {
   };
 });
 
-import { produceVideo, produceAllVideos } from '../index.js';
+import {
+  produceVideo,
+  produceAllVideos,
+  buildGeneratorRegistry,
+  resolveGeneratorSelection,
+} from '../index.js';
+import { isGenerationMethod } from '../../shared/types.js';
+import type { GeneratorSelection, VideoFailure, VideoGenerator } from '../provider.js';
 
 // ---------------------------------------------------------------------------
 // Factories
@@ -232,13 +252,16 @@ describe('produceVideo — assembly failure', () => {
 // ---------------------------------------------------------------------------
 
 describe('produceAllVideos — preconditions', () => {
-  it('returns 0 and logs when ffmpeg is unavailable, without reading the queue', async () => {
+  it('returns 0 and logs when the only generator is unavailable, without reading the queue', async () => {
     mockCheckFfmpeg.mockResolvedValue(false);
     const produced = await produceAllVideos();
     expect(produced).toBe(0);
     expect(mockReadProductQueue).not.toHaveBeenCalled();
     expect(mockAppendError).toHaveBeenCalledWith(
-      expect.objectContaining({ message: 'ffmpeg not installed or not in PATH' }),
+      expect.objectContaining({
+        message:
+          'No video generator available: ffmpeg-slideshow is not available and no fallback is configured',
+      }),
     );
   });
 
@@ -317,5 +340,196 @@ describe('produceAllVideos — production outcomes', () => {
     const failed = lastWrittenQueue()[0]!;
     expect(failed.status).toBe('video_failed');
     expect(failed.failHistory?.at(-1)?.attempt).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D3c — provider selection and the single-hop fallback
+// ---------------------------------------------------------------------------
+
+function fakeGenerator(
+  name: string,
+  outcome: { ok: true } | { ok: false; kind: VideoFailure['kind'] },
+  available = true,
+): VideoGenerator {
+  return {
+    name,
+    isAvailable: async () => available,
+    generate: async () =>
+      outcome.ok
+        ? { ok: true, producedBy: name }
+        : { ok: false, producedBy: name, failure: { kind: outcome.kind } },
+  };
+}
+
+const selectionOf = (
+  primary: VideoGenerator,
+  fallback: VideoGenerator | null = null,
+): GeneratorSelection => ({ primary, fallback });
+
+describe('buildGeneratorRegistry', () => {
+  it('registers the slideshow', () => {
+    expect(buildGeneratorRegistry().map((g) => g.name)).toEqual(['ffmpeg-slideshow']);
+  });
+
+  it('registers only slugs the manifest can record', () => {
+    for (const generator of buildGeneratorRegistry()) {
+      expect(isGenerationMethod(generator.name)).toBe(true);
+    }
+  });
+});
+
+describe('resolveGeneratorSelection', () => {
+  it('resolves the configured primary out of the registry', () => {
+    expect(resolveGeneratorSelection().primary.name).toBe('ffmpeg-slideshow');
+  });
+
+  it('reports no fallback when the config names none', () => {
+    expect(resolveGeneratorSelection().fallback).toBeNull();
+  });
+
+  it('throws on a configured slug that is not registered', () => {
+    mockLoadConfig.mockReturnValueOnce({
+      video: {
+        primaryGenerator: 'kling',
+        fallbackGenerator: '',
+        targetResolution: '1080x1920',
+        targetAspectRatio: '9:16',
+        fontPath: '/font.ttf',
+      },
+    });
+    expect(() => resolveGeneratorSelection()).toThrow(/unknown generator "kling"/);
+  });
+});
+
+describe('produceVideo — provider routing', () => {
+  it('records the generator that produced the file', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true })),
+    );
+    expect(result?.generationMethod).toBe('kling');
+  });
+
+  it('hands the generator the product id alongside the assembly input', async () => {
+    const generate = vi.fn(async () => ({ ok: true, producedBy: 'kling' }));
+    await produceVideo(makeProduct(), makeScript(), makeManifest(), {
+      primary: { name: 'kling', isAvailable: async () => true, generate },
+      fallback: null,
+    });
+    expect(generate).toHaveBeenCalledWith(
+      expect.objectContaining({ productId: 'shop-1', totalDuration: 20 }),
+    );
+  });
+
+  it('falls back on an unavailable primary and records the fallback', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(
+        fakeGenerator('kling', { ok: false, kind: 'unavailable' }),
+        fakeGenerator('ffmpeg-slideshow', { ok: true }),
+      ),
+    );
+    expect(result?.generationMethod).toBe('ffmpeg-slideshow');
+  });
+
+  it('falls back on a timeout', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(
+        fakeGenerator('kling', { ok: false, kind: 'timeout' }),
+        fakeGenerator('ffmpeg-slideshow', { ok: true }),
+      ),
+    );
+    expect(result?.generationMethod).toBe('ffmpeg-slideshow');
+  });
+
+  it('does NOT fall back on a rejection — that would publish what was refused', async () => {
+    const fallback = fakeGenerator('ffmpeg-slideshow', { ok: true });
+    const spy = vi.spyOn(fallback, 'generate');
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: false, kind: 'rejected' }), fallback),
+    );
+    expect(result).toBeNull();
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('does NOT fall back on an error — the output path may be half written', async () => {
+    const fallback = fakeGenerator('ffmpeg-slideshow', { ok: true });
+    const spy = vi.spyOn(fallback, 'generate');
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: false, kind: 'error' }), fallback),
+    );
+    expect(result).toBeNull();
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('returns null when a fallback-eligible failure has no fallback configured', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: false, kind: 'unavailable' })),
+    );
+    expect(result).toBeNull();
+  });
+
+  it('stops after one hop — a failing fallback is not retried', async () => {
+    const fallback = fakeGenerator('ffmpeg-slideshow', { ok: false, kind: 'unavailable' });
+    const spy = vi.spyOn(fallback, 'generate');
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: false, kind: 'unavailable' }), fallback),
+    );
+    expect(result).toBeNull();
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs the failed production once the fallback is exhausted', async () => {
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: false, kind: 'rejected' })),
+    );
+    expect(mockAppendError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'Video assembly failed', productId: 'shop-1' }),
+    );
+  });
+});
+
+describe('produceAllVideos — generator availability', () => {
+  it('produces through the default selection, still reaching the assembler', async () => {
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    const produced = await produceAllVideos();
+    expect(produced).toBe(1);
+    expect(mockAssembleVideo).toHaveBeenCalledTimes(1);
+  });
+
+  // NOTE: the "primary unavailable, fallback carries the batch" path cannot be
+  // driven through produceAllVideos yet — it resolves its own selection from
+  // config, and the registry holds exactly one generator, so no config can
+  // produce a two-generator selection. It is covered at produceVideo level
+  // above via an injected selection; wire it here once D3e registers a second.
+  it('refuses the batch when the sole generator is unavailable', async () => {
+    mockCheckFfmpeg.mockResolvedValue(false);
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    const produced = await produceAllVideos();
+    expect(produced).toBe(0);
+    expect(mockAssembleVideo).not.toHaveBeenCalled();
   });
 });

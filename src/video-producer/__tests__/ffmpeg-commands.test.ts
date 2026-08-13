@@ -9,7 +9,11 @@ vi.mock('../../../src/shared/config.js', async () => ({
 // Also mock relative path used inside ffmpeg-commands.ts itself
 vi.mock('../../shared/config.js', () => ({
   loadConfig: () => ({
-    video: { fontPath: '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf' },
+    video: {
+      fontPath: '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+      targetResolution: '1080x1920',
+      targetAspectRatio: '9:16',
+    },
   }),
 }));
 

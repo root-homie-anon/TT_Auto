@@ -45,13 +45,27 @@ export interface ProductScript {
   writtenAt: string;
 }
 
+/**
+ * Every provider that may appear in a manifest. This list and the video
+ * generator registry (`video-producer/index.ts`) name the same set — the
+ * registry asserts itself against this at selection time, so registering a
+ * generator without adding it here fails loudly before anything renders.
+ */
+export const GENERATION_METHODS = ['ffmpeg-slideshow', 'kling', 'runway'] as const;
+
+export type GenerationMethod = (typeof GENERATION_METHODS)[number];
+
+export function isGenerationMethod(value: string): value is GenerationMethod {
+  return (GENERATION_METHODS as readonly string[]).includes(value);
+}
+
 export interface VideoResult {
   productId: string;
   videoPath: string;
   thumbnailPath: string;
   durationSeconds: number;
   format: VideoFormat;
-  generationMethod: 'ffmpeg-slideshow' | 'kling' | 'runway';
+  generationMethod: GenerationMethod;
   producedAt: string;
 }
 

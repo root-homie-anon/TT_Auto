@@ -39,7 +39,7 @@
     "voiceId": "en-US-GuyNeural"
   },
   "video": {
-    "primaryGenerator": "kling",
+    "primaryGenerator": "ffmpeg-slideshow",
     "fallbackGenerator": "ffmpeg-slideshow",
     "targetAspectRatio": "9:16",
     "targetResolution": "1080x1920",
