@@ -5,6 +5,11 @@ import { readProductQueue, writeProductQueue, appendError } from '../shared/stat
 import { generateVoiceover } from './tts.js';
 import { createSlideshowGenerator } from './slideshow-generator.js';
 import {
+  DEFAULT_AB_SAMPLE_RATE,
+  alternateRequest,
+  planAlternate,
+} from './ab-sampling.js';
+import {
   selectGenerator,
   shouldFallback,
   type GeneratorSelection,
@@ -52,6 +57,15 @@ export function resolveGeneratorSelection(): GeneratorSelection {
     }
   }
   return selectGenerator(loadConfig().video, registry);
+}
+
+/**
+ * `video.abSampleRate`, or off when the key is absent (D3d). Read at call time
+ * like every other config consumer here, so a hot edit takes effect on the next
+ * product rather than the next process.
+ */
+export function resolveSampleRate(): number {
+  return loadConfig().video.abSampleRate ?? DEFAULT_AB_SAMPLE_RATE;
 }
 
 function validateInputs(manifest: AssetManifest, script: ProductScript): string | null {
@@ -119,11 +133,63 @@ async function generateWith(
   return { ok: fallback.ok, producedBy: fallback.producedBy };
 }
 
+/**
+ * The second arm of an A/B sample (D3d), or `null` when this product did not
+ * draw one — see `docs/architecture/video-provider.md` §7.
+ *
+ * Runs only after the primary has already succeeded. A failed product returns
+ * `null` from `produceVideo` regardless, so generating a second video for it
+ * would double the cost of a comparison that has one arm.
+ *
+ * A failed alternate is logged and dropped, never propagated. The sample is an
+ * experiment running alongside the pipeline; turning a shippable video into a
+ * failed product because the experiment's arm did not render would make
+ * enabling sampling a reliability regression.
+ */
+async function generateAlternate(
+  selection: GeneratorSelection,
+  request: VideoRequest,
+  producedBy: string,
+  rate: number,
+): Promise<VideoResult['alternate'] | null> {
+  const plan = planAlternate(selection, request.productId, rate, producedBy);
+  if (!plan.run) {
+    if (plan.reason === 'no-alternate-generator') {
+      console.warn(
+        `[video-producer] video.abSampleRate is ${rate} but primaryGenerator and fallbackGenerator ` +
+          `are the same — there is no second arm to sample against`,
+      );
+    }
+    return null;
+  }
+
+  const altRequest = alternateRequest(request);
+  console.log(
+    `[video-producer] A/B sample: also generating ${request.productId} with ${plan.generator.name}`,
+  );
+
+  const alt = await plan.generator.generate(altRequest);
+  if (!alt.ok) {
+    console.warn(
+      `[video-producer] A/B alternate failed for ${request.productId} (${alt.failure?.kind ?? 'error'}) — ` +
+        `keeping the primary video`,
+    );
+    return null;
+  }
+
+  return {
+    videoPath: altRequest.outputPath,
+    thumbnailPath: altRequest.thumbnailPath,
+    generationMethod: alt.producedBy as GenerationMethod,
+  };
+}
+
 export async function produceVideo(
   product: QueuedProduct,
   script: ProductScript,
   manifest: AssetManifest,
   selection: GeneratorSelection = resolveGeneratorSelection(),
+  sampleRate: number = resolveSampleRate(),
 ): Promise<VideoResult | null> {
   console.log(`[video-producer] Producing video for: ${product.productName.slice(0, 60)}`);
 
@@ -153,9 +219,7 @@ export async function produceVideo(
     }
   }
 
-  // Generate through the selected provider (D3c) rather than calling the
-  // assembler directly.
-  const generated = await generateWith(selection, {
+  const request: VideoRequest = {
     productId: product.tiktokShopId,
     images: manifest.images,
     voiceoverPath,
@@ -165,7 +229,11 @@ export async function produceVideo(
     outputPath,
     thumbnailPath,
     totalDuration: script.durationTargetSeconds,
-  });
+  };
+
+  // Generate through the selected provider (D3c) rather than calling the
+  // assembler directly.
+  const generated = await generateWith(selection, request);
 
   if (!generated.ok) {
     console.error(`[video-producer] Assembly failed for ${product.tiktokShopId}`);
@@ -191,6 +259,9 @@ export async function produceVideo(
     generationMethod: generated.producedBy as GenerationMethod,
     producedAt: new Date().toISOString(),
   };
+
+  const alternate = await generateAlternate(selection, request, generated.producedBy, sampleRate);
+  if (alternate) result.alternate = alternate;
 
   console.log(`[video-producer] Video ready: ${outputPath}`);
   return result;

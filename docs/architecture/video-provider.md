@@ -253,7 +253,20 @@ One commit per step, in order:
   it directly. Suite must stay green with zero test changes.
 - **D3c.** `produceAllVideos` selects through the registry; config keys go live,
   including `targetResolution` / `targetAspectRatio`.
-- **D3d.** A/B sampling path + `.alt.mp4` output + `producedBy` in the manifest.
+- **D3d.** ✅ **SHIPPED 2026-08-13.** A/B sampling path + `.alt` output +
+  `producedBy` in the manifest. `ab-sampling.ts` (pure: `planAlternate`,
+  `withAltSuffix`, `alternateRequest`) + the `produceVideo` wiring, 44 tests.
+  One deviation from §7's sketch: the alternate is named
+  `<name>.alt.<ext>`, not `<outputPath>.alt.mp4` — the sketched form yields
+  `.mp4.alt.mp4`, and a doubled extension reads as a half-written temp
+  artifact and would let any future `*.mp4` sweep count one video twice.
+  Two rules §7 did not state, both of which fall out of "the sample must not
+  cost the pipeline anything": the alternate's **thumbnail** is redirected
+  too (both generators write one, so a shared path would leave the shipping
+  video beside the experiment's thumbnail), and a failed alternate is logged
+  and dropped rather than failing the product. Sampling is also skipped when
+  the fallback already carried the file — the alternate would be the
+  generator that just produced it.
 - **D3e.** The generative provider itself — **blocked on §10 and on a
   credential.** Everything above ships without it.
 

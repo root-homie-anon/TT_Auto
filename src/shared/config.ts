@@ -50,6 +50,13 @@ export interface AppConfig {
   video: {
     primaryGenerator: string;
     fallbackGenerator: string;
+    /**
+     * Fraction of products that also run through the fallback generator for
+     * human comparison (D3d). Optional and absent-means-off: `loadConfig` is a
+     * cast, not a validator, so a config predating this key must read as 0
+     * rather than as `undefined` reaching the split.
+     */
+    abSampleRate?: number;
     targetAspectRatio: string;
     targetResolution: string;
     fontPath: string;

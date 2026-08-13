@@ -67,6 +67,17 @@ export interface VideoResult {
   format: VideoFormat;
   generationMethod: GenerationMethod;
   producedAt: string;
+  /**
+   * The second arm of an A/B sample (D3d), when this product drew one. Present
+   * only on sampled products, and never the file that ships — the poster reads
+   * `videoPath`. It is here so a human comparing the two knows which generator
+   * made which file.
+   */
+  alternate?: {
+    videoPath: string;
+    thumbnailPath: string;
+    generationMethod: GenerationMethod;
+  };
 }
 
 export interface ScoreBreakdown {

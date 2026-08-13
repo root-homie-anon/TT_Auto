@@ -35,6 +35,8 @@ const {
     video: {
       primaryGenerator: 'ffmpeg-slideshow',
       fallbackGenerator: '',
+      // Sampling off by default (D3d), so every pre-D3d test runs one arm.
+      abSampleRate: 0,
       targetResolution: '1080x1920',
       targetAspectRatio: '9:16',
       fontPath: '/font.ttf',
@@ -89,7 +91,12 @@ import {
   resolveGeneratorSelection,
 } from '../index.js';
 import { isGenerationMethod } from '../../shared/types.js';
-import type { GeneratorSelection, VideoFailure, VideoGenerator } from '../provider.js';
+import type {
+  GeneratorSelection,
+  VideoFailure,
+  VideoGenerator,
+  VideoRequest,
+} from '../provider.js';
 
 // ---------------------------------------------------------------------------
 // Factories
@@ -393,6 +400,7 @@ describe('resolveGeneratorSelection', () => {
       video: {
         primaryGenerator: 'kling',
         fallbackGenerator: '',
+        abSampleRate: 0,
         targetResolution: '1080x1920',
         targetAspectRatio: '9:16',
         fontPath: '/font.ttf',
@@ -531,5 +539,238 @@ describe('produceAllVideos — generator availability', () => {
     const produced = await produceAllVideos();
     expect(produced).toBe(0);
     expect(mockAssembleVideo).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D3d — A/B sampling. The split itself is pinned in ab-sampling.test.ts; what
+// is exercised here is what produceVideo does with it: a second file, on its
+// own paths, recorded on the manifest, and never able to sink the primary.
+// ---------------------------------------------------------------------------
+
+describe('produceVideo — A/B sampling', () => {
+  /** A rate of 1 samples every product, so no id has to be hash-hunted here. */
+  const ALWAYS = 1;
+
+  function recordingGenerator(name: string, ok = true) {
+    const generate = vi.fn(async (_request: VideoRequest) =>
+      ok
+        ? { ok: true, producedBy: name }
+        : { ok: false, producedBy: name, failure: { kind: 'error' as const } },
+    );
+    return { generator: { name, isAvailable: async () => true, generate }, generate };
+  }
+
+  it('records the alternate arm on the result', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
+      ALWAYS,
+    );
+    expect(result?.alternate?.generationMethod).toBe('ffmpeg-slideshow');
+  });
+
+  it('writes the alternate video beside the primary, not over it', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
+      ALWAYS,
+    );
+    expect(result?.alternate?.videoPath).not.toBe(result?.videoPath);
+  });
+
+  it('gives the alternate its own thumbnail, so the shipping arm keeps its own', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
+      ALWAYS,
+    );
+    expect(result?.alternate?.thumbnailPath).not.toBe(result?.thumbnailPath);
+  });
+
+  it('names the alternate video with the .alt marker', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
+      ALWAYS,
+    );
+    expect(result?.alternate?.videoPath.endsWith('shop-1-final.alt.mp4')).toBe(true);
+  });
+
+  it('keeps the primary videoPath as the one the poster reads', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
+      ALWAYS,
+    );
+    expect(result?.videoPath.endsWith('shop-1-final.mp4')).toBe(true);
+  });
+
+  it('hands the alternate generator the redirected output path', async () => {
+    const alt = recordingGenerator('ffmpeg-slideshow');
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), alt.generator),
+      ALWAYS,
+    );
+    expect(alt.generate.mock.calls[0]![0].outputPath).toMatch(/shop-1-final\.alt\.mp4$/);
+  });
+
+  it('runs the alternate exactly once', async () => {
+    const alt = recordingGenerator('ffmpeg-slideshow');
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), alt.generator),
+      ALWAYS,
+    );
+    expect(alt.generate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not sample when the rate is zero', async () => {
+    const alt = recordingGenerator('ffmpeg-slideshow');
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), alt.generator),
+      0,
+    );
+    expect(result?.alternate).toBeUndefined();
+  });
+
+  it('leaves the alternate generator untouched when the rate is zero', async () => {
+    const alt = recordingGenerator('ffmpeg-slideshow');
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), alt.generator),
+      0,
+    );
+    expect(alt.generate).not.toHaveBeenCalled();
+  });
+
+  it('does not sample when there is no second generator to compare against', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true })),
+      ALWAYS,
+    );
+    expect(result?.alternate).toBeUndefined();
+  });
+
+  it('does not sample against the generator that just carried a fallback', async () => {
+    const alt = recordingGenerator('ffmpeg-slideshow');
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: false, kind: 'unavailable' }), alt.generator),
+      ALWAYS,
+    );
+    // One call for the fallback that produced the file, and no second one.
+    expect(alt.generate).toHaveBeenCalledTimes(1);
+  });
+
+  it('still returns the primary video when the alternate fails', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(
+        fakeGenerator('kling', { ok: true }),
+        fakeGenerator('ffmpeg-slideshow', { ok: false, kind: 'error' }),
+      ),
+      ALWAYS,
+    );
+    expect(result?.videoPath.endsWith('shop-1-final.mp4')).toBe(true);
+  });
+
+  it('omits the alternate record when the alternate fails', async () => {
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(
+        fakeGenerator('kling', { ok: true }),
+        fakeGenerator('ffmpeg-slideshow', { ok: false, kind: 'error' }),
+      ),
+      ALWAYS,
+    );
+    expect(result?.alternate).toBeUndefined();
+  });
+
+  it('does not log an error for a failed alternate — the product still shipped', async () => {
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(
+        fakeGenerator('kling', { ok: true }),
+        fakeGenerator('ffmpeg-slideshow', { ok: false, kind: 'error' }),
+      ),
+      ALWAYS,
+    );
+    expect(mockAppendError).not.toHaveBeenCalled();
+  });
+
+  it('never samples a product whose primary failed outright', async () => {
+    const alt = recordingGenerator('ffmpeg-slideshow');
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: false, kind: 'rejected' }), alt.generator),
+      ALWAYS,
+    );
+    expect(result).toBeNull();
+  });
+
+  it('defaults the rate to off when config omits abSampleRate', async () => {
+    const alt = recordingGenerator('ffmpeg-slideshow');
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), alt.generator),
+    );
+    expect(alt.generate).not.toHaveBeenCalled();
+  });
+
+  it('reads the rate from config when the caller passes none', async () => {
+    mockLoadConfig.mockReturnValue({
+      video: {
+        primaryGenerator: 'ffmpeg-slideshow',
+        fallbackGenerator: '',
+        abSampleRate: 1,
+        targetResolution: '1080x1920',
+        targetAspectRatio: '9:16',
+        fontPath: '/font.ttf',
+      },
+    });
+    const alt = recordingGenerator('ffmpeg-slideshow');
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), alt.generator),
+    );
+    expect(alt.generate).toHaveBeenCalledTimes(1);
   });
 });

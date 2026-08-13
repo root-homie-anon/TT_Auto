@@ -41,6 +41,7 @@
   "video": {
     "primaryGenerator": "ffmpeg-slideshow",
     "fallbackGenerator": "ffmpeg-slideshow",
+    "abSampleRate": 0,
     "targetAspectRatio": "9:16",
     "targetResolution": "1080x1920",
     "fontPath": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
