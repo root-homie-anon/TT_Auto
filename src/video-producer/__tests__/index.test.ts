@@ -90,6 +90,7 @@ import {
   buildGeneratorRegistry,
   resolveGeneratorSelection,
 } from '../index.js';
+import { createSlideshowGenerator } from '../slideshow-generator.js';
 import { isGenerationMethod } from '../../shared/types.js';
 import type {
   GeneratorSelection,
@@ -175,7 +176,7 @@ beforeEach(() => {
   mockGetProjectRoot.mockReturnValue('/tmp/tt-auto-test');
   mockExistsSync.mockReturnValue(true); // dirs + images + meta/script all present by default
   mockGenerateVoiceover.mockResolvedValue(true);
-  mockAssembleVideo.mockResolvedValue(true);
+  mockAssembleVideo.mockResolvedValue({ ok: true });
   mockCheckFfmpeg.mockResolvedValue(true);
   // Path-aware loader: meta.json → manifest, script.json → script.
   mockReadFileSync.mockImplementation((p: unknown) => {
@@ -245,7 +246,7 @@ describe('produceVideo — voiceover branches', () => {
 
 describe('produceVideo — assembly failure', () => {
   it('returns null and logs a video-assembly error when assembly fails', async () => {
-    mockAssembleVideo.mockResolvedValue(false);
+    mockAssembleVideo.mockResolvedValue({ ok: false, reason: 'ffmpeg-failed' });
     const result = await produceVideo(makeProduct(), makeScript(), makeManifest());
     expect(result).toBeNull();
     expect(mockAppendError).toHaveBeenCalledWith(
@@ -334,7 +335,7 @@ describe('produceAllVideos — production outcomes', () => {
   });
 
   it('marks video_failed with an incremented attempt when production fails', async () => {
-    mockAssembleVideo.mockResolvedValue(false);
+    mockAssembleVideo.mockResolvedValue({ ok: false, reason: 'ffmpeg-failed' });
     mockReadProductQueue.mockReturnValue([
       makeProduct({
         failHistory: [
@@ -456,6 +457,35 @@ describe('produceVideo — provider routing', () => {
       ),
     );
     expect(result?.generationMethod).toBe('ffmpeg-slideshow');
+  });
+
+  // The three above drive fake generators, so they prove the dispatcher honours
+  // a failure kind. These two drive the REAL slideshow over the mocked
+  // assembler, proving it now emits kinds the dispatcher can act on — which is
+  // the whole point of widening the assembler's return type. Before that, every
+  // one of these ended as `error` and no fallback ran.
+  it('hands a timed-out slideshow encode to the fallback', async () => {
+    mockAssembleVideo.mockResolvedValue({ ok: false, reason: 'ffmpeg-timeout' });
+    const result = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(createSlideshowGenerator(), fakeGenerator('kling', { ok: true })),
+    );
+    expect(result?.generationMethod).toBe('kling');
+  });
+
+  it('does not hand a plainly failed slideshow encode to the fallback', async () => {
+    mockAssembleVideo.mockResolvedValue({ ok: false, reason: 'ffmpeg-failed' });
+    const fallback = fakeGenerator('kling', { ok: true });
+    const spy = vi.spyOn(fallback, 'generate');
+    await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(createSlideshowGenerator(), fallback),
+    );
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it('does NOT fall back on a rejection — that would publish what was refused', async () => {
