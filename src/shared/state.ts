@@ -9,7 +9,6 @@ import type {
   PipelineError,
   ResearchLogEntry,
   AnalystSignals,
-  ProductStatus,
 } from './types.js';
 import {
   RETRYABLE_STATUSES,
@@ -19,8 +18,6 @@ import {
   type FailedStatus,
   type RetryConfigOverrides,
 } from './retry-policy.js';
-
-const FAILED_STATUSES: ProductStatus[] = ['assets_failed', 'script_failed', 'video_failed'];
 
 function statePath(filename: string): string {
   const dir = resolve(getProjectRoot(), 'state');
@@ -117,21 +114,6 @@ export function updateProduct(productId: string, update: Partial<QueuedProduct>)
   if (idx === -1) return;
   Object.assign(queue[idx]!, update);
   writeProductQueue(queue);
-}
-
-/**
- * @deprecated Use {@link getRetryableProducts} instead. This function applies a
- * single global maxRetries cap and ignores per-stage cooldowns and structural-failure
- * filters defined in the retry-policy contract. It will be removed once all callers
- * have migrated.
- */
-export function getFailedProducts(maxRetries: number = 3): QueuedProduct[] {
-  const queue = readProductQueue();
-  return queue.filter(
-    (p) =>
-      FAILED_STATUSES.includes(p.status) &&
-      (p.retryCount ?? 0) < maxRetries,
-  );
 }
 
 /**

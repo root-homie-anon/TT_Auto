@@ -115,6 +115,6 @@ Build against:
 - Escalation in §5 for `dead_letter` writes.
 
 Watch out for:
-- `getFailedProducts()` in `src/shared/state.ts:114` already exists but uses a single `maxRetries` arg and compares against `retryCount`. It needs to be replaced (or a new function added) that applies **per-stage** caps from the decision table, **per-stage cooldowns**, and the structural-failure filter. Do not reuse the single-cap path.
+- ~~`getFailedProducts()` in `src/shared/state.ts`~~ — **discharged 2026-08-26.** It applied a single `maxRetries` arg against `retryCount`; `getRetryableProducts()` replaced it with per-stage caps, per-stage cooldowns and the structural-failure filter, and the deprecated helper is deleted. Both retry runners now go through the contract; there is no single-cap path left to reuse.
 - `FailRecord.attempt` field must be written at failure time, not at retry time, so the count matches the retry runner's view of history.
 - ffmpeg-missing is a stage-wide halt, not a per-product dead-letter — implement as an early-exit in the retry runner before touching any queue entries.

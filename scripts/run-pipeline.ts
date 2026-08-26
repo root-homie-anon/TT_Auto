@@ -20,7 +20,7 @@ import type { PipelineStage } from '../src/shared/types.js';
 import { resolve } from 'path';
 import { getProjectRoot, validateEnvironment } from '../src/shared/config.js';
 import { acquireLock, releaseLock, getLockInfo } from '../src/shared/lock.js';
-import { FFMPEG_HALT_SUBSTRING, DEFAULT_STAGE_POLICIES } from '../src/shared/retry-policy.js';
+import { DEFAULT_STAGE_POLICIES, hasFfmpegHalt } from '../src/shared/retry-policy.js';
 
 function printSummary(stats: {
   elapsed: string;
@@ -98,11 +98,7 @@ async function main(): Promise<void> {
     } else {
       // Check for ffmpeg stage-wide halt: if any video_failed product's latest FailRecord
       // contains the ffmpeg-missing signature, log and skip all video_failed retries.
-      const ffmpegHalt = retryable.some((p) => {
-        if (p.status !== 'video_failed') return false;
-        const latestVideoFail = [...(p.failHistory ?? [])].reverse().find((r) => r.status === 'video_failed');
-        return latestVideoFail?.error.includes(FFMPEG_HALT_SUBSTRING) ?? false;
-      });
+      const ffmpegHalt = hasFfmpegHalt(retryable);
 
       if (ffmpegHalt) {
         console.error('[retry-sweep] ffmpeg not installed or not in PATH — skipping all video_failed retries. Fix ffmpeg installation before re-running.');

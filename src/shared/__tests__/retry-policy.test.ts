@@ -1,6 +1,16 @@
 import { describe, it, expect } from 'vitest';
 
-import { wasRetriedInRun } from '../retry-policy.js';
+import {
+  FFMPEG_HALT_SUBSTRING,
+  RETRYABLE_STATUSES,
+  hasFfmpegHalt,
+  isRetryableStatus,
+  planFailureOutcome,
+  retryStage,
+  wasRetriedInRun,
+  type FailedStatus,
+} from '../retry-policy.js';
+import type { FailRecord } from '../types.js';
 
 describe('wasRetriedInRun (B4 consecutive-retry guard)', () => {
   const RUN_START = new Date('2026-06-17T15:00:00.000Z');
@@ -28,5 +38,154 @@ describe('wasRetriedInRun (B4 consecutive-retry guard)', () => {
     // has elapsed — but the product still belongs to this run's window.
     const retriedAt = new Date(RUN_START.getTime() + 1 * 60 * 1000).toISOString();
     expect(wasRetriedInRun(retriedAt, RUN_START)).toBe(true);
+  });
+});
+
+// ─── §6 stage-wide ffmpeg halt ────────────────────────────────────────────────
+
+describe('hasFfmpegHalt (§6 environmental halt)', () => {
+  const videoFail = (error: string): FailRecord => ({
+    status: 'video_failed',
+    error,
+    timestamp: '2026-08-26T10:00:00.000Z',
+    attempt: 1,
+  });
+
+  it('returns false for an empty candidate list', () => {
+    expect(hasFfmpegHalt([])).toBe(false);
+  });
+
+  it('returns true when a video_failed product last failed on the ffmpeg signature', () => {
+    const products = [
+      { status: 'video_failed' as const, failHistory: [videoFail(`assembly aborted: ${FFMPEG_HALT_SUBSTRING}`)] },
+    ];
+    expect(hasFfmpegHalt(products)).toBe(true);
+  });
+
+  it('returns false when a later video failure superseded the ffmpeg one', () => {
+    const products = [
+      {
+        status: 'video_failed' as const,
+        failHistory: [videoFail(FFMPEG_HALT_SUBSTRING), videoFail('encode exited 1')],
+      },
+    ];
+    expect(hasFfmpegHalt(products)).toBe(false);
+  });
+
+  it('ignores an ffmpeg record on a product that has already moved off video_failed', () => {
+    const products = [
+      { status: 'dead_letter' as const, failHistory: [videoFail(FFMPEG_HALT_SUBSTRING)] },
+    ];
+    expect(hasFfmpegHalt(products)).toBe(false);
+  });
+
+  it('returns false for a video_failed product with no fail history at all', () => {
+    expect(hasFfmpegHalt([{ status: 'video_failed' as const, failHistory: undefined }])).toBe(false);
+  });
+});
+
+// ─── §5 escalation after a failed retry attempt ───────────────────────────────
+
+describe('planFailureOutcome (§5 escalation)', () => {
+  const NOW = '2026-08-26T12:00:00.000Z';
+
+  const failures = (status: FailedStatus, count: number, error = 'upstream 503'): FailRecord[] =>
+    Array.from({ length: count }, (_unused, index) => ({
+      status,
+      error,
+      timestamp: NOW,
+      attempt: index + 1,
+    }));
+
+  const plan = (overrides: Partial<Parameters<typeof planFailureOutcome>[0]> = {}) =>
+    planFailureOutcome({
+      failedStatus: 'assets_failed',
+      failHistory: failures('assets_failed', 1),
+      error: 'upstream 503',
+      attempt: 1,
+      timestamp: NOW,
+      ...overrides,
+    });
+
+  it('leaves the product at its failed status while the stage cap has room', () => {
+    expect(plan().status).toBe('assets_failed');
+  });
+
+  it('writes no escalation record while the stage cap has room', () => {
+    expect(plan().escalation).toBeNull();
+  });
+
+  it('escalates to dead_letter once the stage cap is reached', () => {
+    expect(plan({ failHistory: failures('assets_failed', 3) }).status).toBe('dead_letter');
+  });
+
+  it('names the exhausted stage in the escalation record', () => {
+    const outcome = plan({ failHistory: failures('assets_failed', 3), attempt: 4 });
+    expect(outcome.escalation).toEqual({
+      status: 'dead_letter',
+      error: 'max_attempts_exceeded:assets',
+      timestamp: NOW,
+      attempt: 4,
+    });
+  });
+
+  it('counts only the records matching the current failed status', () => {
+    const history = [...failures('assets_failed', 3), ...failures('script_failed', 1)];
+    const outcome = plan({ failedStatus: 'script_failed', failHistory: history });
+    expect(outcome.status).toBe('script_failed');
+  });
+
+  it('escalates video failures at the stricter default cap of two', () => {
+    const outcome = plan({ failedStatus: 'video_failed', failHistory: failures('video_failed', 2) });
+    expect(outcome.status).toBe('dead_letter');
+  });
+
+  it('honours a config override that raises the stage cap', () => {
+    const outcome = plan({
+      failHistory: failures('assets_failed', 3),
+      overrides: { maxAttempts: { assets: 5 } },
+    });
+    expect(outcome.status).toBe('assets_failed');
+  });
+
+  it('honours a config override that lowers the stage cap', () => {
+    const outcome = plan({ overrides: { maxAttempts: { assets: 1 } } });
+    expect(outcome.status).toBe('dead_letter');
+  });
+
+  it('dead-letters a structural failure immediately, with attempts still unspent', () => {
+    const outcome = plan({ error: 'Insufficient images for product 42' });
+    expect(outcome.status).toBe('dead_letter');
+  });
+
+  it('does not claim max_attempts_exceeded when a structural failure ended it', () => {
+    expect(plan({ error: 'Insufficient images for product 42' }).escalation).toBeNull();
+  });
+
+  it('keeps an ffmpeg-missing product retryable even at the stage cap, because the fault is the host, not the product', () => {
+    const outcome = plan({
+      failedStatus: 'video_failed',
+      failHistory: failures('video_failed', 2),
+      error: `assembly aborted: ${FFMPEG_HALT_SUBSTRING}`,
+    });
+    expect(outcome.status).toBe('video_failed');
+  });
+});
+
+// ─── stage identity helpers ───────────────────────────────────────────────────
+
+describe('retryStage', () => {
+  it('maps each failed status to the config-override key for its stage', () => {
+    expect(RETRYABLE_STATUSES.map(retryStage)).toEqual(['assets', 'script', 'video']);
+  });
+});
+
+describe('isRetryableStatus', () => {
+  it('accepts the three statuses the retry runner acts on', () => {
+    expect(RETRYABLE_STATUSES.every(isRetryableStatus)).toBe(true);
+  });
+
+  it('rejects a terminal status so a dead-lettered product is never re-run', () => {
+    expect(isRetryableStatus('dead_letter')).toBe(false);
   });
 });

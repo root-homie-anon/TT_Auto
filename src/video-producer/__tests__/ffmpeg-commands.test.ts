@@ -1,12 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 
-vi.mock('../../../src/shared/config.js', async () => ({
-  loadConfig: () => ({
-    video: { fontPath: '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf' },
-  }),
-}));
-
-// Also mock relative path used inside ffmpeg-commands.ts itself
+// One mock, one module. `../../../src/shared/config.js` and `../../shared/config.js`
+// both resolve to src/shared/config.ts from here, so declaring both registered two
+// factories against the same module id and let the shorter one — which stopped at
+// `fontPath` — win at random, crashing the geometry lookup on a missing
+// `targetResolution` in whichever runs lost the race.
 vi.mock('../../shared/config.js', () => ({
   loadConfig: () => ({
     video: {
