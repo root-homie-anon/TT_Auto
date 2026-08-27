@@ -84,6 +84,120 @@ export function isRetryableStatus(status: ProductStatus): status is FailedStatus
   return RETRYABLE_STATUSES.includes(status as FailedStatus);
 }
 
+/** A rejected config value and why, so a caller can say so rather than silently ignoring it. */
+export interface RetryOverrideWarning {
+  key: string;
+  value: unknown;
+  reason: string;
+}
+
+/** Sanitized overrides plus whatever was thrown away getting there. */
+export interface RetryOverridesFromConfig {
+  overrides: RetryConfigOverrides | undefined;
+  warnings: RetryOverrideWarning[];
+}
+
+const STAGE_KEYS = ['assets', 'script', 'video'] as const;
+
+/**
+ * Reads `config.json`'s `retry` block into overrides, dropping any value that cannot mean
+ * what it says.
+ *
+ * `loadConfig()` is a `JSON.parse` and a cast — it validates nothing — so every value here
+ * arrives unchecked. Passing one straight through is how `--max-attempts abc` used to disable
+ * the cap entirely: no comparison against `NaN` is ever true, so the limit silently stopped
+ * existing. A cap is the wrong thing to lose quietly, so a malformed value falls back to the
+ * default from the decision table.
+ *
+ * **Dropped, not fatal, but never silent.** A bad tuning number should not stop a pipeline the
+ * way a missing font file does — the defaults are a working policy. But an operator who edited
+ * `config.json` believes they changed something, so every rejection comes back as a warning for
+ * the caller to surface. Returning them rather than logging keeps this pure.
+ */
+export function retryOverridesFromConfig(retry: unknown): RetryOverridesFromConfig {
+  const warnings: RetryOverrideWarning[] = [];
+  if (retry === undefined || retry === null) return { overrides: undefined, warnings };
+  if (typeof retry !== 'object') {
+    warnings.push({ key: 'retry', value: retry, reason: 'not an object' });
+    return { overrides: undefined, warnings };
+  }
+
+  const block = retry as Record<string, unknown>;
+  const maxAttempts = readStageNumbers(block.maxAttempts, 'retry.maxAttempts', isPositiveInteger, 'not a positive integer', warnings);
+  const cooldownMinutes = readStageNumbers(block.cooldownMinutes, 'retry.cooldownMinutes', isNonNegativeNumber, 'not a number >= 0', warnings);
+
+  const overrides: RetryConfigOverrides = {};
+  if (maxAttempts) overrides.maxAttempts = maxAttempts;
+  if (cooldownMinutes) overrides.cooldownMinutes = cooldownMinutes;
+
+  return {
+    overrides: Object.keys(overrides).length > 0 ? overrides : undefined,
+    warnings,
+  };
+}
+
+function readStageNumbers(
+  raw: unknown,
+  path: string,
+  isValid: (value: unknown) => boolean,
+  reason: string,
+  warnings: RetryOverrideWarning[],
+): Record<'assets' | 'script' | 'video', number> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object') {
+    warnings.push({ key: path, value: raw, reason: 'not an object' });
+    return undefined;
+  }
+
+  const source = raw as Record<string, unknown>;
+  const result: Partial<Record<'assets' | 'script' | 'video', number>> = {};
+  for (const stage of STAGE_KEYS) {
+    const value = source[stage];
+    if (value === undefined) continue;
+    if (!isValid(value)) {
+      warnings.push({ key: `${path}.${stage}`, value, reason });
+      continue;
+    }
+    result[stage] = value as number;
+  }
+  return Object.keys(result).length > 0
+    ? (result as Record<'assets' | 'script' | 'video', number>)
+    : undefined;
+}
+
+function isPositiveInteger(value: unknown): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1;
+}
+
+function isNonNegativeNumber(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * Layers [higher] on top of [lower], per stage and per field.
+ *
+ * The merge is per *value*, not per object: a CLI flag that sets only `maxAttempts` must not
+ * discard a cooldown the operator configured, and a config block that sets only the video
+ * stage must not erase a flag covering all three. Replacing wholesale is what the runner did
+ * before the config block was read at all, and it was only correct because there was nothing
+ * underneath to lose.
+ */
+export function mergeRetryOverrides(
+  lower: RetryConfigOverrides | undefined,
+  higher: RetryConfigOverrides | undefined,
+): RetryConfigOverrides | undefined {
+  if (!lower) return higher;
+  if (!higher) return lower;
+
+  const merged: RetryConfigOverrides = {};
+  const maxAttempts = { ...lower.maxAttempts, ...higher.maxAttempts };
+  const cooldownMinutes = { ...lower.cooldownMinutes, ...higher.cooldownMinutes };
+  if (Object.keys(maxAttempts).length > 0) merged.maxAttempts = maxAttempts;
+  if (Object.keys(cooldownMinutes).length > 0) merged.cooldownMinutes = cooldownMinutes;
+
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 /**
  * Returns the resolved policy for the given failed status, merging config overrides
  * on top of the defaults from the decision table.

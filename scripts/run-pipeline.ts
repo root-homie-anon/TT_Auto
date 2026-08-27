@@ -18,9 +18,13 @@ import {
 } from '../src/shared/state.js';
 import type { PipelineStage } from '../src/shared/types.js';
 import { resolve } from 'path';
-import { getProjectRoot, validateEnvironment } from '../src/shared/config.js';
+import { getProjectRoot, loadConfig, validateEnvironment } from '../src/shared/config.js';
 import { acquireLock, releaseLock, getLockInfo } from '../src/shared/lock.js';
-import { DEFAULT_STAGE_POLICIES, hasFfmpegHalt } from '../src/shared/retry-policy.js';
+import {
+  DEFAULT_STAGE_POLICIES,
+  hasFfmpegHalt,
+  retryOverridesFromConfig,
+} from '../src/shared/retry-policy.js';
 
 function printSummary(stats: {
   elapsed: string;
@@ -91,7 +95,13 @@ async function main(): Promise<void> {
     // Retry sweep — reset eligible failed products before research begins
     console.log('--- Retry Sweep ---');
     const sweepNow = new Date();
-    const retryable = getRetryableProducts(sweepNow, undefined, new Date(startTime));
+    const { overrides: retryOverrides, warnings } = retryOverridesFromConfig(loadConfig().retry);
+    for (const warning of warnings) {
+      console.warn(
+        `[retry-sweep] Ignoring config.json ${warning.key}=${JSON.stringify(warning.value)} — ${warning.reason}. Using the default.`,
+      );
+    }
+    const retryable = getRetryableProducts(sweepNow, retryOverrides, new Date(startTime));
 
     if (retryable.length === 0) {
       console.log('[retry-sweep] No products eligible for retry');

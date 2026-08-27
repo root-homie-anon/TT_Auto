@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { readFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
-import { getProjectRoot, validateEnvironment } from '../src/shared/config.js';
+import { getProjectRoot, loadConfig, validateEnvironment } from '../src/shared/config.js';
 import {
   readProductQueue,
   writeProductQueue,
@@ -12,8 +12,10 @@ import {
   hasFfmpegHalt,
   isRetryableStatus,
   retryStage,
+  mergeRetryOverrides,
   planFailureOutcome,
   resolvePolicy,
+  retryOverridesFromConfig,
   type FailedStatus,
   type RetryConfigOverrides,
 } from '../src/shared/retry-policy.js';
@@ -44,7 +46,7 @@ function parseArgs(): {
   const args = process.argv.slice(2);
   let statusFilter: string | null = null;
   let productFilter: string | null = null;
-  let overrides: RetryConfigOverrides | undefined;
+  let cliOverrides: RetryConfigOverrides | undefined;
   let dryRun = false;
 
   for (let i = 0; i < args.length; i++) {
@@ -62,7 +64,9 @@ function parseArgs(): {
         console.error(`--max-attempts must be a positive integer, got "${raw}".`);
         process.exit(1);
       }
-      overrides = { maxAttempts: { assets: maxAttempts, script: maxAttempts, video: maxAttempts } };
+      cliOverrides = {
+        maxAttempts: { assets: maxAttempts, script: maxAttempts, video: maxAttempts },
+      };
     } else if (arg === '--dry-run') {
       dryRun = true;
     } else if (arg === '--help' || arg === '-h') {
@@ -76,9 +80,23 @@ function parseArgs(): {
       console.log('');
       console.log('Eligibility (per-stage caps, cooldowns and structural-failure filters) comes');
       console.log('from the policy table; defaults are assets 3/30m, script 3/5m, video 2/60m.');
+      console.log('config.json retry.{maxAttempts,cooldownMinutes}.{assets,script,video} override');
+      console.log('those defaults; --max-attempts overrides both, for all three stages.');
       process.exit(0);
     }
   }
+
+  // config.json under the flag: a --max-attempts on the command line is a deliberate
+  // one-off and outranks the file, but only for the values it actually names. Anything it
+  // leaves alone still comes from config.json, and anything config.json leaves alone still
+  // comes from the decision table.
+  const fromConfig = retryOverridesFromConfig(loadConfig().retry);
+  for (const warning of fromConfig.warnings) {
+    console.warn(
+      `Ignoring config.json ${warning.key}=${JSON.stringify(warning.value)} — ${warning.reason}. Using the default.`,
+    );
+  }
+  const overrides = mergeRetryOverrides(fromConfig.overrides, cliOverrides);
 
   return { statusFilter, productFilter, overrides, dryRun };
 }

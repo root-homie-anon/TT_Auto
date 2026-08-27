@@ -1,15 +1,20 @@
 import { describe, it, expect } from 'vitest';
 
 import {
+  DEFAULT_STAGE_POLICIES,
   FFMPEG_HALT_SUBSTRING,
   RETRYABLE_STATUSES,
   hasFfmpegHalt,
   isRetryableStatus,
+  mergeRetryOverrides,
   planFailureOutcome,
+  resolvePolicy,
+  retryOverridesFromConfig,
   retryStage,
   wasRetriedInRun,
   type FailedStatus,
 } from '../retry-policy.js';
+import { loadConfig } from '../config.js';
 import type { FailRecord } from '../types.js';
 
 describe('wasRetriedInRun (B4 consecutive-retry guard)', () => {
@@ -187,5 +192,129 @@ describe('isRetryableStatus', () => {
 
   it('rejects a terminal status so a dead-lettered product is never re-run', () => {
     expect(isRetryableStatus('dead_letter')).toBe(false);
+  });
+});
+
+// ─── config.json → overrides ──────────────────────────────────────────────────
+
+describe('retryOverridesFromConfig', () => {
+  it('reads a per-stage cap out of the config block', () => {
+    const { overrides } = retryOverridesFromConfig({ maxAttempts: { video: 5 } });
+
+    expect(overrides?.maxAttempts).toEqual({ video: 5 });
+  });
+
+  it('reads a per-stage cooldown out of the config block', () => {
+    const { overrides } = retryOverridesFromConfig({ cooldownMinutes: { assets: 90 } });
+
+    expect(overrides?.cooldownMinutes).toEqual({ assets: 90 });
+  });
+
+  it('returns no overrides when the block is absent', () => {
+    expect(retryOverridesFromConfig(undefined).overrides).toBeUndefined();
+  });
+
+  // A cap that silently stops existing is the --max-attempts NaN bug in a new place.
+  it('drops a non-numeric cap rather than passing NaN into the comparison', () => {
+    const { overrides } = retryOverridesFromConfig({ maxAttempts: { video: 'lots' } });
+
+    expect(overrides).toBeUndefined();
+  });
+
+  it('drops a zero cap, which would mean no attempt is ever allowed', () => {
+    expect(retryOverridesFromConfig({ maxAttempts: { assets: 0 } }).overrides).toBeUndefined();
+  });
+
+  it('drops a fractional cap, since an attempt is not divisible', () => {
+    expect(retryOverridesFromConfig({ maxAttempts: { script: 2.5 } }).overrides).toBeUndefined();
+  });
+
+  it('drops a negative cooldown, which would put the next attempt in the past', () => {
+    expect(
+      retryOverridesFromConfig({ cooldownMinutes: { video: -10 } }).overrides,
+    ).toBeUndefined();
+  });
+
+  it('accepts a zero cooldown, which legitimately means retry immediately', () => {
+    const { overrides } = retryOverridesFromConfig({ cooldownMinutes: { script: 0 } });
+
+    expect(overrides?.cooldownMinutes).toEqual({ script: 0 });
+  });
+
+  it('names the rejected key so an operator learns their edit did nothing', () => {
+    const { warnings } = retryOverridesFromConfig({ maxAttempts: { video: 'lots' } });
+
+    expect(warnings).toEqual([
+      { key: 'retry.maxAttempts.video', value: 'lots', reason: 'not a positive integer' },
+    ]);
+  });
+
+  it('keeps the valid siblings of a rejected value', () => {
+    const { overrides } = retryOverridesFromConfig({
+      maxAttempts: { assets: 7, video: -1 },
+    });
+
+    expect(overrides?.maxAttempts).toEqual({ assets: 7 });
+  });
+
+  it('rejects a retry block that is not an object at all', () => {
+    expect(retryOverridesFromConfig('yes').warnings).toEqual([
+      { key: 'retry', value: 'yes', reason: 'not an object' },
+    ]);
+  });
+});
+
+describe('mergeRetryOverrides', () => {
+  it('lets the higher layer win on a value both set', () => {
+    const merged = mergeRetryOverrides(
+      { maxAttempts: { video: 2 } },
+      { maxAttempts: { video: 9 } },
+    );
+
+    expect(merged?.maxAttempts?.video).toBe(9);
+  });
+
+  // A CLI flag that names only maxAttempts must not discard a configured cooldown.
+  it('keeps a lower-layer field the higher layer never mentions', () => {
+    const merged = mergeRetryOverrides(
+      { cooldownMinutes: { assets: 90 } },
+      { maxAttempts: { assets: 9 } },
+    );
+
+    expect(merged?.cooldownMinutes?.assets).toBe(90);
+  });
+
+  it('keeps a lower-layer stage the higher layer never mentions', () => {
+    const merged = mergeRetryOverrides(
+      { maxAttempts: { assets: 7 } },
+      { maxAttempts: { video: 9 } },
+    );
+
+    expect(merged?.maxAttempts).toEqual({ assets: 7, video: 9 });
+  });
+
+  it('returns the higher layer when there is nothing underneath', () => {
+    expect(mergeRetryOverrides(undefined, { maxAttempts: { video: 9 } })?.maxAttempts).toEqual({
+      video: 9,
+    });
+  });
+
+  it('returns the lower layer when nothing is layered on top', () => {
+    expect(mergeRetryOverrides({ maxAttempts: { video: 2 } }, undefined)?.maxAttempts).toEqual({
+      video: 2,
+    });
+  });
+});
+
+describe('the shipped config.json retry block', () => {
+  // The block exists so the key is discoverable and tunable, not to change behaviour.
+  // If it ever disagrees with the decision table, one of the two is a silent policy change.
+  it('resolves to exactly the defaults it was seeded from', () => {
+    const { overrides, warnings } = retryOverridesFromConfig(loadConfig().retry);
+
+    expect(warnings).toEqual([]);
+    for (const status of RETRYABLE_STATUSES) {
+      expect(resolvePolicy(status, overrides)).toEqual(DEFAULT_STAGE_POLICIES[status]);
+    }
   });
 });
