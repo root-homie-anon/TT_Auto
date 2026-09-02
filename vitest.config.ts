@@ -8,17 +8,20 @@ export default defineConfig({
     include: [
       'src/**/__tests__/**/*.test.ts',
       'dashboard/src/**/__tests__/**/*.test.ts',
+      // Component tests declare `@vitest-environment jsdom` per file; the suite
+      // default stays node so the 43 non-DOM files pay nothing for it.
+      'dashboard/src/**/__tests__/**/*.test.tsx',
     ],
     coverage: {
       provider: 'v8',
-      include: ['src/**/*.ts', 'dashboard/src/**/*.ts'],
+      include: ['src/**/*.ts', 'dashboard/src/**/*.ts', 'dashboard/src/**/*.tsx'],
       exclude: ['src/**/__tests__/**', 'dashboard/src/**/__tests__/**'],
     },
   },
   resolve: {
     // Allow .js extension imports to resolve .ts files (tsx / vitest pattern).
     // '@' alias resolves to dashboard/src — mirrors dashboard/tsconfig.json paths.
-    extensions: ['.ts', '.js'],
+    extensions: ['.ts', '.tsx', '.js'],
     alias: {
       '@': resolve(__dirname, 'dashboard/src'),
     },
