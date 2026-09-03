@@ -1,9 +1,10 @@
 /**
  * Tests for the dead-letter route helper layer (dead-letter.ts).
  *
- * We test through the helper functions directly — the Next.js route handlers
- * are thin wrappers around them (validation + JSON serialization only) and
- * are covered by the integration assertions below on the helper return values.
+ * We test through the helper functions directly. This file does NOT import the
+ * route — the handlers own the zod schema and the reason-to-status mapping, and
+ * asserting on a helper's return value does not execute either. Those live in
+ * `route-handler.test.ts` beside this one.
  *
  * Filesystem is mocked via vi.hoisted so no state/ directory is touched.
  */

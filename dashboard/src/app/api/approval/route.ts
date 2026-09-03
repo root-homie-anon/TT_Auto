@@ -28,8 +28,11 @@ export function GET(): NextResponse {
   try {
     return NextResponse.json(getApprovalState());
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal server error';
-    return NextResponse.json({ error: message }, { status: 500 });
+    // The dashboard is unauthenticated (see SECURITY FLAG above), and fs errors
+    // carry the server's absolute paths — `EACCES: ... open '/Users/.../state/x.json'`.
+    // Log the real cause, hand the caller a fixed string.
+    console.error('[api] handler failed', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
 
@@ -84,7 +87,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       duplicateIds: result.duplicateIds,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal server error';
-    return NextResponse.json({ error: message }, { status: 500 });
+    // The dashboard is unauthenticated (see SECURITY FLAG above), and fs errors
+    // carry the server's absolute paths — `EACCES: ... open '/Users/.../state/x.json'`.
+    // Log the real cause, hand the caller a fixed string.
+    console.error('[api] handler failed', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

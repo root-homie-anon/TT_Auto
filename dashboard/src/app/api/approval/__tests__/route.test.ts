@@ -1,8 +1,10 @@
 /**
  * Tests for the approval route helper layer (approval.ts).
  *
- * We test through the helper functions directly — the Next.js route handlers
- * are thin wrappers (validation + JSON serialization only). The filesystem is
+ * We test through the helper functions directly. This file does NOT import the
+ * route — the handlers own the discriminated-union schema, the 500-id cap and
+ * the reason-to-status mapping, none of which a helper assertion executes; those
+ * live in `route-handler.test.ts` beside this one. The filesystem is
  * mocked via vi.hoisted with a path-aware in-memory fake keyed by basename, so
  * the multi-file read → resolve → atomic-write flow runs faithfully without
  * touching a real state/ directory.
