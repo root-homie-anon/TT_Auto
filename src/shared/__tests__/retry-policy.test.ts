@@ -6,6 +6,7 @@ import {
   RETRYABLE_STATUSES,
   hasFfmpegHalt,
   isRetryableStatus,
+  isStructuralFailure,
   mergeRetryOverrides,
   planFailureOutcome,
   resolvePolicy,
@@ -316,5 +317,117 @@ describe('the shipped config.json retry block', () => {
     for (const status of RETRYABLE_STATUSES) {
       expect(resolvePolicy(status, overrides)).toEqual(DEFAULT_STAGE_POLICIES[status]);
     }
+  });
+});
+
+// ─── resolvePolicy ────────────────────────────────────────────────────────────
+
+// resolvePolicy and isStructuralFailure are both load-bearing in `state.ts`'s
+// retry-eligibility filter (lines 148 and 157) and in `run-retry.ts`, but until
+// now only one assertion touched either: the shipped-config check above, which
+// passes whenever overrides are absent. These cover the override arithmetic and
+// the signature matching directly.
+
+describe('resolvePolicy', () => {
+  it('returns the decision-table defaults when no overrides are supplied', () => {
+    expect(resolvePolicy('video_failed')).toEqual(DEFAULT_STAGE_POLICIES.video_failed);
+  });
+
+  it('returns the defaults when the overrides object is empty', () => {
+    expect(resolvePolicy('assets_failed', {})).toEqual(DEFAULT_STAGE_POLICIES.assets_failed);
+  });
+
+  it('keys maxAttempts overrides by stage name, not by failed status', () => {
+    expect(resolvePolicy('assets_failed', { maxAttempts: { assets: 9 } }).maxAttempts).toBe(9);
+  });
+
+  it('keys cooldownMinutes overrides by stage name, not by failed status', () => {
+    expect(resolvePolicy('script_failed', { cooldownMinutes: { script: 11 } }).cooldownMinutes)
+      .toBe(11);
+  });
+
+  it('leaves cooldownMinutes at the default when only maxAttempts is overridden', () => {
+    expect(resolvePolicy('video_failed', { maxAttempts: { video: 5 } }).cooldownMinutes)
+      .toBe(DEFAULT_STAGE_POLICIES.video_failed.cooldownMinutes);
+  });
+
+  it('leaves maxAttempts at the default when only cooldownMinutes is overridden', () => {
+    expect(resolvePolicy('video_failed', { cooldownMinutes: { video: 5 } }).maxAttempts)
+      .toBe(DEFAULT_STAGE_POLICIES.video_failed.maxAttempts);
+  });
+
+  it('does not let one stage\'s override leak into another stage', () => {
+    expect(resolvePolicy('video_failed', { maxAttempts: { assets: 99 } }).maxAttempts)
+      .toBe(DEFAULT_STAGE_POLICIES.video_failed.maxAttempts);
+  });
+
+  // `?? base` rather than `|| base`: 0 means "never retry this stage", which is a
+  // legitimate way to switch a stage off from config. `||` would silently restore
+  // the default and keep retrying the stage the operator just disabled.
+  it('honours an explicit maxAttempts of 0 rather than falling back to the default', () => {
+    expect(resolvePolicy('assets_failed', { maxAttempts: { assets: 0 } }).maxAttempts).toBe(0);
+  });
+
+  it('honours an explicit cooldownMinutes of 0 rather than falling back to the default', () => {
+    expect(resolvePolicy('assets_failed', { cooldownMinutes: { assets: 0 } }).cooldownMinutes)
+      .toBe(0);
+  });
+
+  it('carries the structural list through unchanged, since config cannot override it', () => {
+    expect(resolvePolicy('video_failed', { maxAttempts: { video: 1 } }).structural)
+      .toEqual(DEFAULT_STAGE_POLICIES.video_failed.structural);
+  });
+
+  it('carries retryableTo through unchanged, since config cannot override it', () => {
+    expect(resolvePolicy('script_failed', { maxAttempts: { script: 1 } }).retryableTo)
+      .toBe(DEFAULT_STAGE_POLICIES.script_failed.retryableTo);
+  });
+});
+
+// ─── isStructuralFailure ──────────────────────────────────────────────────────
+
+describe('isStructuralFailure', () => {
+  it('matches a signature that is the whole error string', () => {
+    expect(isStructuralFailure('assets_failed', 'Insufficient images')).toBe(true);
+  });
+
+  // The contract is `String.includes`, not equality — real errors arrive wrapped
+  // in context ("Product shop-1: Insufficient images (2 of 5)").
+  it('matches a signature embedded in a longer error string', () => {
+    expect(isStructuralFailure('assets_failed', 'Product shop-1: Insufficient images (2 of 5)'))
+      .toBe(true);
+  });
+
+  it('does not match an unrelated error', () => {
+    expect(isStructuralFailure('assets_failed', 'ETIMEDOUT fetching image')).toBe(false);
+  });
+
+  it('does not match an empty error string', () => {
+    expect(isStructuralFailure('video_failed', '')).toBe(false);
+  });
+
+  // Signatures are scoped per stage. "Asset manifest not found" is structural for
+  // the script stage, which reads the manifest; the assets stage is what *writes*
+  // it, so the same text there is an ordinary failure and stays retryable.
+  it('does not treat another stage\'s signature as structural', () => {
+    expect(isStructuralFailure('assets_failed', 'Asset manifest not found')).toBe(false);
+  });
+
+  it('matches the second signature in a stage that declares several', () => {
+    expect(isStructuralFailure('script_failed', 'Asset validation failed')).toBe(true);
+  });
+
+  it('treats the ffmpeg halt sentinel as structural for the video stage', () => {
+    expect(isStructuralFailure('video_failed', FFMPEG_HALT_SUBSTRING)).toBe(true);
+  });
+
+  it('matches a later video signature, not just the first in the list', () => {
+    expect(isStructuralFailure('video_failed', 'Input validation failed')).toBe(true);
+  });
+
+  // Matching is case-sensitive. Pinned so a future signature edit that changes
+  // capitalisation is a failing test rather than a silently dead rule.
+  it('is case-sensitive, so a differently-cased error is not structural', () => {
+    expect(isStructuralFailure('assets_failed', 'insufficient images')).toBe(false);
   });
 });
