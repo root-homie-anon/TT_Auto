@@ -8,6 +8,7 @@ import {
   getRetryableProducts,
   appendError,
 } from '../src/shared/state.js';
+import { parseRetryArgs, RETRY_USAGE_LINES } from '../src/shared/retry-args.js';
 import {
   hasFfmpegHalt,
   isRetryableStatus,
@@ -37,53 +38,28 @@ function loadScript(productId: string): ProductScript | null {
   return JSON.parse(readFileSync(path, 'utf-8')) as ProductScript;
 }
 
+/**
+ * Resolve the command line into the sweep's inputs.
+ *
+ * The parsing decisions live in `src/shared/retry-args.ts` so they can be tested;
+ * what stays here is the part a test cannot observe — printing, exiting, and
+ * layering `config.json` under the flags.
+ */
 function parseArgs(): {
   statusFilter: string | null;
   productFilter: string | null;
   overrides: RetryConfigOverrides | undefined;
   dryRun: boolean;
 } {
-  const args = process.argv.slice(2);
-  let statusFilter: string | null = null;
-  let productFilter: string | null = null;
-  let cliOverrides: RetryConfigOverrides | undefined;
-  let dryRun = false;
+  const parsed = parseRetryArgs(process.argv.slice(2));
 
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === '--status' && args[i + 1]) {
-      statusFilter = args[++i]!;
-    } else if (arg === '--product' && args[i + 1]) {
-      productFilter = args[++i]!;
-    } else if (arg === '--max-attempts' && args[i + 1]) {
-      const raw = args[++i]!;
-      const maxAttempts = Number(raw);
-      // A non-numeric flag used to sail through as NaN, which no comparison is ever
-      // true against — the cap silently stopped existing. Refuse it loudly instead.
-      if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
-        console.error(`--max-attempts must be a positive integer, got "${raw}".`);
-        process.exit(1);
-      }
-      cliOverrides = {
-        maxAttempts: { assets: maxAttempts, script: maxAttempts, video: maxAttempts },
-      };
-    } else if (arg === '--dry-run') {
-      dryRun = true;
-    } else if (arg === '--help' || arg === '-h') {
-      console.log('Retry failed products in the pipeline, per docs/architecture/retry-policy.md.\n');
-      console.log('Usage:');
-      console.log('  npm run retry                           # retry every eligible failed product');
-      console.log('  npm run retry -- --status assets_failed  # retry only asset failures');
-      console.log('  npm run retry -- --product <id>          # retry a specific product');
-      console.log('  npm run retry -- --dry-run               # show what would be retried');
-      console.log('  npm run retry -- --max-attempts 5        # per-stage cap for all three stages');
-      console.log('');
-      console.log('Eligibility (per-stage caps, cooldowns and structural-failure filters) comes');
-      console.log('from the policy table; defaults are assets 3/30m, script 3/5m, video 2/60m.');
-      console.log('config.json retry.{maxAttempts,cooldownMinutes}.{assets,script,video} override');
-      console.log('those defaults; --max-attempts overrides both, for all three stages.');
-      process.exit(0);
-    }
+  if (parsed.kind === 'help') {
+    for (const line of RETRY_USAGE_LINES) console.log(line);
+    process.exit(0);
+  }
+  if (parsed.kind === 'error') {
+    console.error(parsed.message);
+    process.exit(1);
   }
 
   // config.json under the flag: a --max-attempts on the command line is a deliberate
@@ -96,9 +72,14 @@ function parseArgs(): {
       `Ignoring config.json ${warning.key}=${JSON.stringify(warning.value)} — ${warning.reason}. Using the default.`,
     );
   }
-  const overrides = mergeRetryOverrides(fromConfig.overrides, cliOverrides);
+  const overrides = mergeRetryOverrides(fromConfig.overrides, parsed.cliOverrides);
 
-  return { statusFilter, productFilter, overrides, dryRun };
+  return {
+    statusFilter: parsed.statusFilter,
+    productFilter: parsed.productFilter,
+    overrides,
+    dryRun: parsed.dryRun,
+  };
 }
 
 async function retryProduct(

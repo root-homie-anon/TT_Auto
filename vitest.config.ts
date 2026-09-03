@@ -14,7 +14,11 @@ export default defineConfig({
     ],
     coverage: {
       provider: 'v8',
-      include: ['src/**/*.ts', 'dashboard/src/**/*.ts', 'dashboard/src/**/*.tsx'],
+      // `scripts/` is included so the ten operator entry points report a real
+      // number instead of being absent from the report entirely, which reads as
+      // covered. They are thin shells over tested modules by design; the number
+      // is meant to be low, not zero-by-omission.
+      include: ['src/**/*.ts', 'scripts/**/*.ts', 'dashboard/src/**/*.ts', 'dashboard/src/**/*.tsx'],
       exclude: ['src/**/__tests__/**', 'dashboard/src/**/__tests__/**'],
     },
   },
