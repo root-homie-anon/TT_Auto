@@ -69,6 +69,19 @@ Deferred until revenue milestone. No backlog items yet.
 
 ## Done
 
+### 2026-09-21 (autonomous cron) — the performance CLI reported success for figures it never recorded
+
+`scripts/update-performance.ts` is the next script down the path the 2026-09-03 entry named: its parsing is now the pure `parseMetricsArgs` / `parseMetricEntry` in `src/shared/metrics-args.ts`, and the script keeps only argv, the file read, printing and exit codes. 43 tests on the parser, 2 on the return value it now depends on.
+
+**Three ways the shipped script accepted input, wrote nothing or wrote the wrong thing, and printed a success line.** All three were reproduced against the unmodified script before anything changed. This matters more here than in most places: `analyzePerformance` only ever looks at videos whose `views` is above zero, so a dropped metric does not lose one number — it keeps the whole video out of every ranking, while the operator who typed it believes it is in.
+  - **The bulk counter counted attempts, not updates.** `updatePerformance` returned `void` and merely logged unknown ids, so `--file` incremented `updated` unconditionally. A file of two stale ids printed *"Updated 2 videos"* having written nothing. The sibling `update-commission.ts` had this right all along — its `setCommissionRate` returns a boolean and the loop counts it. `updatePerformance` now returns whether it wrote, and the script reports `Updated N of M` and exits non-zero when any id missed.
+  - **Every non-`productId` key in a bulk entry was spread into the record unchecked.** `{"productId":"p1","view":5000,"productName":"OOPS","views":"1200","likes":-40,"notes":"junk"}` left the posted log holding `views` as the *string* `"1200"`, a negative `likes`, and three junk keys inside an object typed as seven numbers — and the `view` typo meant the figure the operator meant to enter was never recorded. Unknown fields are now refused by name, quoted numbers are coerced rather than persisted as strings, and negatives and fractional counts are rejected (`commissionEarned` stays fractional — it is currency, not a count).
+  - **A non-numeric flag value was dropped and the rest applied.** `p1 --views abc --likes 50` recorded likes, skipped views and printed *"Updated performance for: ..."*. Unknown flags (`--view 900`) and value flags left empty were likewise ignored. All now refuse, the same rule `retry-args.ts` already applied to the retry sweep.
+
+**A `--file` import is validated end to end before any of it is written.** The old loop applied entries one at a time as it read them, so a bad entry halfway down left the posted log half-updated with no message describing the state. Nothing is written unless every entry parses.
+
+**Not done, and deliberately:** `update-commission.ts` shares the `--file` shape and reads `entry.rate` without a type check, so a quoted `"0.15"` passes its `rate < 0 || rate > 1` range guard and is stored as a string. Narrower than anything above (the range check does catch real mistakes, and the stored value still coerces in arithmetic), and it belongs with that script's own extraction rather than bolted onto this one. The remaining untested entry points, largest first: `run-pipeline.ts` (277), `run-video.ts` (110), `check-queue.ts` (82), `clean-output.ts` (61), `run-researcher.ts` (52).
+
 ### 2026-09-03 (autonomous cron) — the retry CLI accepted three arguments it then silently ignored
 
 `scripts/run-retry.ts`'s `parseArgs` is now the pure `parseRetryArgs` in `src/shared/retry-args.ts`, and the script keeps only what a test cannot observe — reading `process.argv`, printing, exiting, and layering `config.json` under the flags. Same extraction as `output-retention.ts` and `posting-window.ts`: the decision leaves the operator shell, the shell stays thin.

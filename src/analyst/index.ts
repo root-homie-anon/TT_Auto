@@ -17,15 +17,23 @@ import {
   classifyCategoriesByEngagement,
 } from './metrics.js';
 
+/**
+ * Merge measured figures into one posted video's performance record.
+ *
+ * @returns Whether the record was found and written. Callers that report a count
+ *   to an operator must use this: a bulk import of ids that match nothing writes
+ *   nothing, and reporting it as a successful update is how a wholly failed
+ *   import reads as a successful one.
+ */
 export function updatePerformance(
   productId: string,
   performance: Partial<VideoPerformance>,
-): void {
+): boolean {
   const posted = readPosted();
   const idx = posted.findIndex((p) => p.productId === productId);
   if (idx === -1) {
     console.error(`[analyst] Product ${productId} not found in posted log`);
-    return;
+    return false;
   }
 
   const existing = posted[idx]!;
@@ -35,6 +43,7 @@ export function updatePerformance(
   };
   writePosted(posted);
   console.log(`[analyst] Updated performance for: ${existing.productName.slice(0, 50)}`);
+  return true;
 }
 
 export function analyzePerformance(): void {

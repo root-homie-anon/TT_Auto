@@ -2,113 +2,116 @@ import 'dotenv/config';
 import { readFileSync, existsSync } from 'fs';
 import { updatePerformance } from '../src/analyst/index.js';
 import { readPosted } from '../src/shared/state.js';
-import type { VideoPerformance } from '../src/shared/types.js';
+import {
+  parseMetricsArgs,
+  parseMetricEntry,
+  UPDATE_PERF_USAGE_LINES,
+} from '../src/shared/metrics-args.js';
+
+/**
+ * Operator entry point for typing measured figures back into the posted log.
+ *
+ * Only the impure half lives here — argv, the file read, printing and exit codes.
+ * Every decision about what the input means belongs to `shared/metrics-args.ts`,
+ * where it is tested; see that module for why each rejection exists.
+ */
 
 function printUsage(): void {
-  console.log('Update performance metrics for a posted video.\n');
-  console.log('Usage:');
-  console.log('  tsx scripts/update-performance.ts <product-id> --views 1000 --likes 50 --clicks 10');
-  console.log('  tsx scripts/update-performance.ts --file metrics.json\n');
-  console.log('CLI flags: --views, --likes, --comments, --shares, --clicks, --conversions, --commission\n');
-  console.log('JSON file format:');
-  console.log('  [{ "productId": "abc123", "views": 1000, "likes": 50, ... }]\n');
+  for (const line of UPDATE_PERF_USAGE_LINES) {
+    console.log(line);
+  }
 
   const posted = readPosted();
   if (posted.length > 0) {
-    console.log('Posted videos:');
+    console.log('\nPosted videos:');
     for (const p of posted) {
       const v = p.performance.views;
-      console.log(`  ${p.productId}  ${v > 0 ? `${v.toLocaleString()} views` : 'no data'}  ${p.productName.slice(0, 50)}`);
+      console.log(
+        `  ${p.productId}  ${v > 0 ? `${v.toLocaleString()} views` : 'no data'}  ${p.productName.slice(0, 50)}`,
+      );
     }
   } else {
-    console.log('No posted videos yet.');
+    console.log('\nNo posted videos yet.');
   }
 }
 
-function parseCliMetrics(args: string[]): Partial<VideoPerformance> {
-  const metrics: Partial<VideoPerformance> = {};
-  const flagMap: Record<string, keyof VideoPerformance> = {
-    '--views': 'views',
-    '--likes': 'likes',
-    '--comments': 'comments',
-    '--shares': 'shares',
-    '--clicks': 'clicks',
-    '--conversions': 'conversions',
-    '--commission': 'commissionEarned',
-  };
-
-  for (let i = 0; i < args.length; i++) {
-    const flag = args[i]!;
-    const key = flagMap[flag];
-    if (key && i + 1 < args.length) {
-      const value = parseFloat(args[i + 1]!);
-      if (!isNaN(value)) {
-        metrics[key] = value;
-      }
-      i++; // skip value
-    }
-  }
-
-  return metrics;
-}
-
-interface BulkMetricEntry {
-  productId: string;
-  views?: number;
-  likes?: number;
-  comments?: number;
-  shares?: number;
-  clicks?: number;
-  conversions?: number;
-  commissionEarned?: number;
-}
-
-function main(): void {
-  const args = process.argv.slice(2);
-
-  if (args.length === 0) {
-    printUsage();
-    return;
-  }
-
-  // Bulk mode: --file metrics.json
-  if (args[0] === '--file') {
-    const filePath = args[1];
-    if (!filePath || !existsSync(filePath)) {
-      console.error(`File not found: ${filePath ?? '(none)'}`);
-      process.exit(1);
-    }
-
-    const entries = JSON.parse(readFileSync(filePath, 'utf-8')) as BulkMetricEntry[];
-    if (!Array.isArray(entries)) {
-      console.error('JSON file must contain an array of metric objects');
-      process.exit(1);
-    }
-
-    let updated = 0;
-    for (const entry of entries) {
-      const { productId, ...metrics } = entry;
-      if (!productId) {
-        console.error('Each entry must have a productId');
-        continue;
-      }
-      updatePerformance(productId, metrics);
-      updated++;
-    }
-    console.log(`\nUpdated ${updated} videos`);
-    return;
-  }
-
-  // Single mode: <product-id> --views N --likes N ...
-  const productId = args[0]!;
-  const metrics = parseCliMetrics(args.slice(1));
-
-  if (Object.keys(metrics).length === 0) {
-    console.error('No metrics provided. Use flags like --views 1000 --likes 50');
+function runBulk(filePath: string): void {
+  if (!existsSync(filePath)) {
+    console.error(`File not found: ${filePath}`);
     process.exit(1);
   }
 
-  updatePerformance(productId, metrics);
+  let entries: unknown;
+  try {
+    entries = JSON.parse(readFileSync(filePath, 'utf-8'));
+  } catch (error) {
+    console.error(`${filePath} is not valid JSON: ${(error as Error).message}`);
+    process.exit(1);
+  }
+
+  if (!Array.isArray(entries)) {
+    console.error('JSON file must contain an array of metric objects');
+    process.exit(1);
+  }
+
+  // Validate the whole file before writing any of it. A bulk import is one
+  // operator action; applying the first half and rejecting the second leaves the
+  // posted log in a state no one asked for and no message describes.
+  const parsed = entries.map((entry, index) => parseMetricEntry(entry, index));
+  const rejected = parsed.filter((entry) => !entry.ok);
+
+  if (rejected.length > 0) {
+    for (const entry of rejected) {
+      console.error(entry.message);
+    }
+    console.error(`\nNothing was written — ${rejected.length} of ${parsed.length} entries are invalid.`);
+    process.exit(1);
+  }
+
+  let updated = 0;
+  let missing = 0;
+  for (const entry of parsed) {
+    if (!entry.ok) continue;
+    if (updatePerformance(entry.productId, entry.metrics)) {
+      updated++;
+    } else {
+      missing++;
+    }
+  }
+
+  console.log(`\nUpdated ${updated} of ${parsed.length} videos`);
+  if (missing > 0) {
+    // Previously these counted as updates, so an import whose ids were all stale
+    // printed the same line as one that worked.
+    console.error(`${missing} product id${missing === 1 ? '' : 's'} were not in the posted log`);
+    process.exit(1);
+  }
+}
+
+function main(): void {
+  const parsed = parseMetricsArgs(process.argv.slice(2));
+
+  switch (parsed.kind) {
+    case 'usage':
+      printUsage();
+      return;
+
+    case 'error':
+      console.error(parsed.message);
+      console.error('\nRun with --help for usage.');
+      process.exit(1);
+      return;
+
+    case 'bulk':
+      runBulk(parsed.filePath);
+      return;
+
+    case 'single':
+      if (!updatePerformance(parsed.productId, parsed.metrics)) {
+        process.exit(1);
+      }
+      return;
+  }
 }
 
 main();

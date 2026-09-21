@@ -139,6 +139,21 @@ describe('updatePerformance', () => {
 
     expect(errors.join('\n')).toContain('ghost');
   });
+
+  it('reports success to the caller when the record was written', () => {
+    mockReadPosted.mockReturnValue([postedVideo({ productId: 'p-1' })]);
+
+    expect(updatePerformance('p-1', { views: 500 })).toBe(true);
+  });
+
+  it('reports failure to the caller when the product is unknown', () => {
+    // `update-performance.ts --file` counts its successes from this return
+    // value. While it was `void`, a bulk import whose ids all missed printed the
+    // same "Updated N videos" line as one that landed.
+    mockReadPosted.mockReturnValue([postedVideo({ productId: 'p-1' })]);
+
+    expect(updatePerformance('nope', { views: 500 })).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------
