@@ -1,6 +1,19 @@
 import 'dotenv/config';
 import { readFileSync, existsSync } from 'fs';
 import { readProductQueue, writeProductQueue } from '../src/shared/state.js';
+import {
+  parseCommissionArgs,
+  parseCommissionEntry,
+} from '../src/shared/commission-args.js';
+import type { QueuedProduct } from '../src/shared/types.js';
+
+/**
+ * Set commission rates on queued products.
+ *
+ * Every decision about what the input means belongs to `shared/commission-args.ts`,
+ * which is pure and tested. This file owns only the effects: reading argv, reading
+ * the file, printing, exiting, and the single write.
+ */
 
 function printUsage(): void {
   console.log('Set commission rates for queued products.\n');
@@ -23,70 +36,111 @@ function printUsage(): void {
   }
 }
 
-interface BulkEntry {
-  productId: string;
-  rate: number;
+function fail(message: string): never {
+  console.error(message);
+  process.exit(1);
 }
 
-function setCommissionRate(productId: string, rate: number): boolean {
-  if (rate < 0 || rate > 1) {
-    console.error(`Invalid rate ${rate} for ${productId} — must be between 0 and 1`);
-    return false;
+/** Apply validated rates to the queue in memory. Returns how many rows changed. */
+function applyRates(queue: QueuedProduct[], rates: ReadonlyMap<string, number>): number {
+  let updated = 0;
+  for (const product of queue) {
+    const rate = rates.get(product.tiktokShopId);
+    if (rate === undefined) continue;
+    product.commissionRate = rate;
+    console.log(`[commission] Set ${product.tiktokShopId} → ${(rate * 100).toFixed(1)}%`);
+    updated++;
   }
+  return updated;
+}
+
+function readEntries(filePath: string): unknown {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf-8');
+  } catch (err) {
+    return fail(`Could not read ${filePath}: ${(err as Error).message}`);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    // The shipped script let this throw, so a stray comma printed a stack trace.
+    return fail(`${filePath} is not valid JSON: ${(err as Error).message}`);
+  }
+}
+
+function runBulk(filePath: string): void {
+  if (!existsSync(filePath)) {
+    fail(`File not found: ${filePath}`);
+  }
+
+  const entries = readEntries(filePath);
+  if (!Array.isArray(entries)) {
+    fail('JSON file must contain an array of { productId, rate } objects');
+  }
+  if (entries.length === 0) {
+    fail(`${filePath} contains no entries`);
+  }
+
+  const parsed = entries.map((entry, index) => parseCommissionEntry(entry, index));
+  const problems = parsed.flatMap((p) => (p.ok ? [] : [p.message]));
 
   const queue = readProductQueue();
-  const idx = queue.findIndex((p) => p.tiktokShopId === productId);
-  if (idx === -1) {
-    console.error(`Product ${productId} not found in queue`);
-    return false;
+  const known = new Set(queue.map((p) => p.tiktokShopId));
+  for (const entry of parsed) {
+    if (entry.ok && !known.has(entry.productId)) {
+      problems.push(`${entry.productId} is not in the product queue`);
+    }
   }
 
-  queue[idx]!.commissionRate = rate;
-  writeProductQueue(queue);
-  console.log(`[commission] Set ${productId} → ${(rate * 100).toFixed(1)}%`);
-  return true;
-}
-
-function main(): void {
-  const args = process.argv.slice(2);
-
-  if (args.length === 0) {
-    printUsage();
-    return;
-  }
-
-  // Bulk mode
-  if (args[0] === '--file') {
-    const filePath = args[1];
-    if (!filePath || !existsSync(filePath)) {
-      console.error(`File not found: ${filePath ?? '(none)'}`);
-      process.exit(1);
-    }
-
-    const entries = JSON.parse(readFileSync(filePath, 'utf-8')) as BulkEntry[];
-    if (!Array.isArray(entries)) {
-      console.error('JSON file must contain an array of { productId, rate } objects');
-      process.exit(1);
-    }
-
-    let updated = 0;
-    for (const entry of entries) {
-      if (setCommissionRate(entry.productId, entry.rate)) updated++;
-    }
-    console.log(`\nUpdated ${updated} products`);
-    return;
-  }
-
-  // Single mode
-  const productId = args[0]!;
-  const rate = parseFloat(args[1] ?? '');
-
-  if (isNaN(rate)) {
-    console.error('Rate must be a number (e.g., 0.15 for 15%)');
+  // Validate the whole payload before writing any of it. The shipped script
+  // wrote each entry as it went, so a file whose third entry was junk still
+  // persisted the first two — and, when two entries shared a productId, the
+  // junk one overwrote the good one and the run still reported success.
+  if (problems.length > 0) {
+    console.error(`Refusing to apply ${filePath} — ${problems.length} problem(s), nothing was written:`);
+    for (const problem of problems) console.error(`  ${problem}`);
     process.exit(1);
   }
 
-  setCommissionRate(productId, rate);
+  const rates = new Map<string, number>();
+  for (const entry of parsed) {
+    if (entry.ok) rates.set(entry.productId, entry.rate);
+  }
+
+  const updated = applyRates(queue, rates);
+  writeProductQueue(queue);
+  console.log(`\nUpdated ${updated} product${updated === 1 ? '' : 's'}`);
+}
+
+function runSingle(productId: string, rate: number): void {
+  const queue = readProductQueue();
+  if (!queue.some((p) => p.tiktokShopId === productId)) {
+    fail(`Product ${productId} not found in queue`);
+  }
+
+  const updated = applyRates(queue, new Map([[productId, rate]]));
+  writeProductQueue(queue);
+  console.log(`\nUpdated ${updated} product${updated === 1 ? '' : 's'}`);
+}
+
+function main(): void {
+  const parsed = parseCommissionArgs(process.argv.slice(2));
+
+  switch (parsed.kind) {
+    case 'usage':
+      printUsage();
+      return;
+    case 'error':
+      fail(parsed.message);
+      return;
+    case 'bulk':
+      runBulk(parsed.filePath);
+      return;
+    case 'single':
+      runSingle(parsed.productId, parsed.rate);
+      return;
+  }
 }
 
 main();

@@ -69,6 +69,24 @@ Deferred until revenue milestone. No backlog items yet.
 
 ## Done
 
+### 2026-09-21 (autonomous cron) — a commission rate of "abc" was accepted, stored, and reported as a success
+
+The next script down the path the previous entry named. `update-commission.ts` guarded its rate with `rate < 0 || rate > 1`, and **both comparisons are false for a value that is not a number at all** — `JSON.parse` returns `any` and the result was cast straight to `BulkEntry[]`, so nothing ever checked the type. Four defects, each reproduced against the unmodified script before anything changed:
+
+- `{"rate": "abc"}` passed the guard, was stored as the string `"abc"`, printed `[commission] Set p1 -> NaN%`, and was counted in `Updated 1 products`. The usage listing then renders the product as `NaN%` forever.
+- `{"rate": "0.15"}` is the worse one: it passes by coercion, prints a perfectly plausible `15.0%`, and leaves a **string** in a field typed `number | null`. Nothing looks wrong at any point.
+- A missing `rate` key stored `undefined`, which `JSON.stringify` drops — so the field silently vanished from the queue entry, and the run still reported success.
+- `--file` wrote each entry as it went, so a three-entry file with one good row, one unknown id and one junk rate **persisted the good row, then overwrote it with the junk one**, and reported `Updated 2 products`. Nothing was validated end to end.
+
+Command-line mode had the same shape: `parseFloat('0.15abc')` is `0.15`, so a typo was accepted and the numeric prefix recorded.
+
+Parsing and validation extracted to the pure `src/shared/commission-args.ts`, matching the split `metrics-args.ts` and `retry-args.ts` already got; the script keeps only effects (argv, file read, printing, exit, one write). A `--file` payload is now validated in full — including that every `productId` exists in the queue — before any of it is written, and malformed JSON is reported rather than thrown as a stack trace. Booleans are rejected explicitly, because `true < 0` and `true > 1` are both false and a bare range check reads `true` as a rate of one.
+
+34 tests. Suite **1139 passed across 51 files** (was 1105/50), `tsc --noEmit` clean. Two mutations, both caught: dropping the `typeof value !== 'number'` check failed 8 tests, and widening the range guard to drop the negative bound failed 1.
+
+**Next in the same vein:** `run-pipeline.ts` (277 lines), `run-video.ts` (110), `check-queue.ts` (82) — the remaining operator entry points under `scripts/`, none of which any test executes.
+
+
 ### 2026-09-21 (autonomous cron) — the performance CLI reported success for figures it never recorded
 
 `scripts/update-performance.ts` is the next script down the path the 2026-09-03 entry named: its parsing is now the pure `parseMetricsArgs` / `parseMetricEntry` in `src/shared/metrics-args.ts`, and the script keeps only argv, the file read, printing and exit codes. 43 tests on the parser, 2 on the return value it now depends on.
