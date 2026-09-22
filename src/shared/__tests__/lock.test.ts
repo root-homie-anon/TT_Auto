@@ -42,7 +42,7 @@ vi.mock('../state.js', () => ({
   appendError: mockAppendError,
 }));
 
-import { acquireLock } from '../lock.js';
+import { acquireLock, releaseLock, getLockInfo } from '../lock.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -136,5 +136,113 @@ describe('acquireLock — stale-lock detection', () => {
     expect(mockWriteFileSync).not.toHaveBeenCalled();
     // No error logged — this is a normal in-window block, not a stale reclaim.
     expect(mockAppendError).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// releaseLock / getLockInfo
+//
+// Both are called by every entry point — `scripts/run-pipeline.ts`,
+// `scripts/run-retry.ts` and `scripts/run-video.ts` all acquire, report via
+// getLockInfo when blocked, and release in their exit path — and neither had a
+// test. The two failures being guarded against are the expensive ones for a
+// single-instance guard: releasing a lock this process does not own (two
+// pipelines then run concurrently against the same state files), and failing to
+// release one it does (the next run is blocked for the whole stale threshold,
+// which acquireLock computes as 2x maxRunMinutes).
+// ---------------------------------------------------------------------------
+
+const LOCK_PATH = '/tmp/tt-auto-lock-test/state/.lock';
+
+describe('releaseLock — ownership', () => {
+  beforeEach(() => {
+    mockUnlinkSync.mockClear();
+    mockReadFileSync.mockClear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  it('removes the lock file when this process owns it', () => {
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(makeLockContent(LIVE_PID, 'pipeline', 5));
+
+    releaseLock();
+
+    expect(mockUnlinkSync).toHaveBeenCalledWith(LOCK_PATH);
+  });
+
+  it('leaves a lock held by another process in place', () => {
+    // The guard that matters: without it, any exiting run deletes whatever lock
+    // it finds, and the next start-up walks straight past a live pipeline.
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(makeLockContent(DEAD_PID, 'pipeline', 5));
+
+    releaseLock();
+
+    expect(mockUnlinkSync).not.toHaveBeenCalled();
+  });
+
+  it('does not read a lock file that is not there', () => {
+    mockExistsSync.mockReturnValue(false);
+
+    releaseLock();
+
+    expect(mockReadFileSync).not.toHaveBeenCalled();
+  });
+
+  it('leaves a lock whose pid line is unparseable in place', () => {
+    // NaN === process.pid is false, so the fail-safe direction is already the
+    // one taken: a corrupt lock is respected rather than deleted. Pinned so a
+    // later "tidy up the NaN case" cannot quietly invert it.
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue('not-a-pid\npipeline\n2026-09-22T10:00:00.000Z');
+
+    releaseLock();
+
+    expect(mockUnlinkSync).not.toHaveBeenCalled();
+  });
+});
+
+describe('getLockInfo — what a blocked run reports', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  it('reports no lock when the file is absent', () => {
+    mockExistsSync.mockReturnValue(false);
+
+    expect(getLockInfo()).toBeNull();
+  });
+
+  it('reports the holder recorded in the file', () => {
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue('4242\nretry\n2026-09-22T10:00:00.000Z');
+
+    expect(getLockInfo()).toEqual({
+      pid: 4242,
+      label: 'retry',
+      since: '2026-09-22T10:00:00.000Z',
+    });
+  });
+
+  it('reports no lock when the pid line is unparseable', () => {
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue('corrupt\npipeline\n2026-09-22T10:00:00.000Z');
+
+    expect(getLockInfo()).toBeNull();
+  });
+
+  it('reports empty label and timestamp for a truncated lock file', () => {
+    // A run killed between open and write leaves a one-line file. Every entry
+    // point interpolates these two fields into the message it prints, so
+    // throwing here would replace "blocked by pid N" with a stack trace.
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue('4242');
+
+    expect(getLockInfo()).toEqual({ pid: 4242, label: '', since: '' });
   });
 });
