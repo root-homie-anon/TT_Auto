@@ -8,9 +8,14 @@ const stageConfig: Record<string, { label: string; color: string; bg: string }> 
   posted: { label: 'Posted', color: 'text-green-400', bg: 'bg-green-500' },
 };
 
+// The three retryable failure statuses, matching check-queue.ts's definition of
+// a failed product. `dead_letter` is excluded — it has its own operator panel.
+const FAILURE_STATUSES = ['assets_failed', 'script_failed', 'video_failed'];
+
 export function PipelineStages({ counts }: { counts: Record<string, number> }) {
   const stages = ['queued', 'assets_ready', 'script_ready', 'video_ready', 'post_ready', 'posted'];
   const total = Object.values(counts).reduce((s, c) => s + c, 0) || 1;
+  const failedCount = FAILURE_STATUSES.reduce((s, status) => s + (counts[status] ?? 0), 0);
 
   return (
     <div className="rounded-xl border border-gray-800 bg-gray-900/50 p-6">
@@ -41,10 +46,10 @@ export function PipelineStages({ counts }: { counts: Record<string, number> }) {
           );
         })}
       </div>
-      {(counts['assets_failed'] ?? 0) > 0 && (
+      {failedCount > 0 && (
         <div className="mt-3 text-center">
           <span className="text-sm text-rose-400">
-            {counts['assets_failed']} failed
+            {failedCount} failed
           </span>
         </div>
       )}
