@@ -30,6 +30,11 @@ import {
 } from '../src/shared/retry-policy.js';
 import { selectRetryCandidates } from '../src/shared/retry-runner.js';
 import { runPackagingSweep } from '../src/shared/packaging-sweep.js';
+import {
+  countQueueStatuses,
+  mergeRunErrors,
+  terminalStage,
+} from '../src/shared/run-summary.js';
 
 function printSummary(stats: {
   elapsed: string;
@@ -240,44 +245,34 @@ async function main(): Promise<void> {
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
     // Count statuses from the queue for the summary
-    const finalQueue = readProductQueue();
-    const assetsReady = finalQueue.filter((p) => p.status === 'assets_ready' || p.status === 'script_ready' || p.status === 'video_ready' || p.status === 'post_ready').length;
-    const assetsFailed = finalQueue.filter((p) => p.status === 'assets_failed').length;
-    const scriptsReady = finalQueue.filter((p) => p.status === 'script_ready' || p.status === 'video_ready' || p.status === 'post_ready').length;
-    const scriptsFailed = finalQueue.filter((p) => p.status === 'script_failed').length;
-    const videosFailed = finalQueue.filter((p) => p.status === 'video_failed').length;
+    const counts = countQueueStatuses(readProductQueue());
 
-    // Include any errors logged by agents during this run
-    const recentErrors = readErrors().filter((e) => {
-      const errTime = new Date(e.timestamp).getTime();
-      return errTime >= startTime;
+    // Fold in the failures agents logged during this run
+    const runErrors = mergeRunErrors({
+      caught: errors,
+      logged: readErrors(),
+      startTime,
     });
-    for (const e of recentErrors) {
-      if (!errors.includes(e.message)) {
-        errors.push(`[${e.agent}] ${e.message}${e.productId ? ` (${e.productId})` : ''}`);
-      }
-    }
 
     printSummary({
       elapsed,
       productsFound,
-      assetsReady,
-      assetsFailed,
-      scriptsReady,
-      scriptsFailed,
+      assetsReady: counts.assetsReady,
+      assetsFailed: counts.assetsFailed,
+      scriptsReady: counts.scriptsReady,
+      scriptsFailed: counts.scriptsFailed,
       videosProduced,
-      videosFailed,
+      videosFailed: counts.videosFailed,
       packaged,
-      errors,
+      errors: runErrors,
     });
 
-    const terminalStage: PipelineStage = errors.length > 0 ? 'failed' : 'done';
     writeLastRun({
       timestamp: new Date().toISOString(),
       productsFound,
       videosProduced,
-      errors,
-      currentStage: terminalStage,
+      errors: runErrors,
+      currentStage: terminalStage(runErrors),
       stageStartedAt: new Date().toISOString(),
     });
 
