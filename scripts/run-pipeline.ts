@@ -3,7 +3,11 @@ import { runResearcher } from '../src/researcher/index.js';
 import { collectAllAssets } from '../src/asset-collector/index.js';
 import { writeAllScripts } from '../src/scriptwriter/index.js';
 import { produceAllVideos } from '../src/video-producer/index.js';
-import { buildPostingPackage, getDailyBriefing } from '../src/content-manager/index.js';
+import {
+  buildPostingPackage,
+  getDailyBriefing,
+  isAtPostingLimit,
+} from '../src/content-manager/index.js';
 import { analyzePerformance, generateSignals } from '../src/analyst/index.js';
 import { postApprovedVideos } from '../src/poster/index.js';
 import { createPlatformPoster } from '../src/poster/platform-poster.js';
@@ -25,6 +29,7 @@ import {
   retryOverridesFromConfig,
 } from '../src/shared/retry-policy.js';
 import { selectRetryCandidates } from '../src/shared/retry-runner.js';
+import { runPackagingSweep } from '../src/shared/packaging-sweep.js';
 
 function printSummary(stats: {
   elapsed: string;
@@ -181,15 +186,22 @@ async function main(): Promise<void> {
     const queue = readProductQueue();
     const videoReady = queue.filter((p) => p.status === 'video_ready');
     const today = new Date().toISOString().split('T')[0]!;
-    for (const product of videoReady) {
-      const videoPath = resolve(getProjectRoot(), 'output', today, `${product.tiktokShopId}-final.mp4`);
-      const result = buildPostingPackage(product, videoPath);
-      if (result) {
-        packaged++;
-      } else {
-        console.log(`[pipeline] Packaging skipped for ${product.productName.slice(0, 50)} (limit reached or video missing)`);
-        break;
-      }
+    const sweep = runPackagingSweep({
+      products: videoReady,
+      isAtLimit: isAtPostingLimit,
+      packageOne: (product) =>
+        buildPostingPackage(
+          product,
+          resolve(getProjectRoot(), 'output', today, `${product.tiktokShopId}-final.mp4`),
+        ),
+    });
+    packaged = sweep.packagedCount;
+
+    for (const skip of sweep.skipped) {
+      console.log(`[pipeline] Packaging skipped for ${skip.productName.slice(0, 50)} — its video is missing or empty; the rest of the queue was packaged anyway`);
+    }
+    if (sweep.stoppedAtLimit) {
+      console.log(`[pipeline] Weekly posting limit reached — ${sweep.held.length} product(s) held in queue`);
     }
 
     // Step 6: Update analyst signals + performance analysis

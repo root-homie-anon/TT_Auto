@@ -26,7 +26,12 @@ function getPostsThisWeek(): PostedVideo[] {
   return postsInTrailingWeek(readPosted(), new Date());
 }
 
-function isAtPostingLimit(): boolean {
+/**
+ * Exported because `buildPostingPackage` answers `null` to this and to two
+ * per-product problems alike, so a caller packaging a batch has no other way to
+ * tell "stop, the week is full" from "this one product's video is missing".
+ */
+export function isAtPostingLimit(): boolean {
   const config = loadConfig();
   return isAtWeeklyLimit(getPostsThisWeek().length, config.channel.maxVideosPerWeek);
 }
