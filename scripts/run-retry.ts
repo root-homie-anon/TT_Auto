@@ -10,7 +10,6 @@ import {
 } from '../src/shared/state.js';
 import { parseRetryArgs, RETRY_USAGE_LINES } from '../src/shared/retry-args.js';
 import {
-  hasFfmpegHalt,
   isRetryableStatus,
   retryStage,
   mergeRetryOverrides,
@@ -20,6 +19,11 @@ import {
   type FailedStatus,
   type RetryConfigOverrides,
 } from '../src/shared/retry-policy.js';
+import {
+  resolveRetryInputs,
+  selectRetryCandidates,
+  shouldRecordFailure,
+} from '../src/shared/retry-runner.js';
 import { acquireLock, releaseLock, getLockInfo } from '../src/shared/lock.js';
 import { collectAssets } from '../src/asset-collector/index.js';
 import { writeScript } from '../src/scriptwriter/index.js';
@@ -123,25 +127,26 @@ async function retryProduct(
     if (failedStatus === 'assets_failed') {
       const manifest = await collectAssets(product);
       success = manifest !== null;
-    } else if (failedStatus === 'script_failed') {
+    } else {
       const manifest = loadManifest(product.tiktokShopId);
-      if (!manifest) {
-        console.error(`[retry] No manifest on disk for ${product.tiktokShopId} — cannot retry script`);
-        failureError = 'Asset manifest not found';
+      // The script stage never reads a script off disk; only the video stage does.
+      const script = failedStatus === 'video_failed' ? loadScript(product.tiktokShopId) : null;
+      const inputs = resolveRetryInputs({
+        failedStatus,
+        hasManifest: manifest !== null,
+        hasScript: script !== null,
+      });
+
+      if (inputs.kind === 'missing') {
+        console.error(
+          `[retry] No ${inputs.missing} on disk for ${product.tiktokShopId} — cannot retry ${retryStage(failedStatus)}`,
+        );
+        failureError = inputs.failureError;
         success = false;
-      } else {
-        const script = await writeScript(product, manifest);
-        success = script !== null;
-      }
-    } else if (failedStatus === 'video_failed') {
-      const manifest = loadManifest(product.tiktokShopId);
-      const script = loadScript(product.tiktokShopId);
-      if (!manifest || !script) {
-        const missing = !manifest ? 'manifest' : 'script';
-        console.error(`[retry] No ${missing} on disk for ${product.tiktokShopId} — cannot retry video`);
-        failureError = !manifest ? 'Missing manifest file on disk' : 'Missing script file on disk';
-        success = false;
-      } else {
+      } else if (failedStatus === 'script_failed' && manifest) {
+        const written = await writeScript(product, manifest);
+        success = written !== null;
+      } else if (manifest && script) {
         const result = await produceVideo(product, script, manifest);
         success = result !== null;
       }
@@ -177,7 +182,7 @@ async function retryProduct(
       // they fail. Only record one here when they did not — a second record for
       // one attempt would spend two of the stage's attempts on it.
       const history = p.failHistory ?? [];
-      if (history.length === historyBefore) {
+      if (shouldRecordFailure(historyBefore, history.length)) {
         history.push({ status: failedStatus, error: failureError, timestamp: now, attempt });
       }
       const latestError =
@@ -230,28 +235,19 @@ async function main(): Promise<void> {
     // Eligibility comes from the retry-policy contract — per-stage caps, per-stage
     // cooldowns and the structural-failure filter — so the manual runner and the
     // in-run sweep in run-pipeline.ts agree on what "retryable" means.
-    let candidates = getRetryableProducts(new Date(), overrides);
+    const { selected: candidates, ffmpegHalted } = selectRetryCandidates({
+      eligible: getRetryableProducts(new Date(), overrides),
+      statusFilter,
+      productFilter,
+    });
 
-    if (statusFilter) {
-      candidates = candidates.filter((p) => p.status === statusFilter);
-    }
-    if (productFilter) {
-      candidates = candidates.filter(
-        (p) => p.tiktokShopId === productFilter || p.id === productFilter,
-      );
-    }
-
-    // ffmpeg-missing is environmental (§6): every video retry would fail the same
-    // way, so the whole video stage sits this run out rather than each product
-    // spending an attempt on it.
-    if (hasFfmpegHalt(candidates)) {
+    if (ffmpegHalted) {
       console.error('[retry] ffmpeg not installed or not in PATH — skipping all video_failed retries. Fix ffmpeg before re-running.');
       appendError({
         timestamp: new Date().toISOString(),
         agent: 'retry',
         message: 'ffmpeg not installed or not in PATH — video_failed retries skipped',
       });
-      candidates = candidates.filter((p) => p.status !== 'video_failed');
     }
 
     if (candidates.length === 0) {

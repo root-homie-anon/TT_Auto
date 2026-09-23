@@ -29,6 +29,25 @@ export interface StagePolicy {
 export const FFMPEG_HALT_SUBSTRING = 'ffmpeg not installed or not in PATH';
 
 /**
+ * Structural signatures the retry runner writes itself when a stage cannot start
+ * because its input file is absent from disk.
+ *
+ * These are named rather than inlined for the same reason as
+ * {@link FFMPEG_HALT_SUBSTRING}: the runner has to produce the exact string the
+ * stage's `structural` list matches on, and a hand-typed copy that drifts would
+ * silently downgrade an unretryable product from "dead-letter now" to "burn the
+ * whole attempt budget re-reading a file that will never appear, then die with
+ * `max_attempts_exceeded`" — a false account of why it died.
+ *
+ * The script and video stages deliberately use **different** strings for the same
+ * missing manifest: each belongs to its own stage's `structural` list, so they are
+ * per-stage signatures rather than an inconsistency to unify.
+ */
+export const MISSING_MANIFEST_FOR_SCRIPT = 'Asset manifest not found';
+export const MISSING_MANIFEST_FOR_VIDEO = 'Missing manifest file on disk';
+export const MISSING_SCRIPT_FOR_VIDEO = 'Missing script file on disk';
+
+/**
  * Default per-stage policy values from the decision table in §2 / §6.
  * These are overridden by config.json `retry` block at runtime via `resolvePolicy`.
  */
@@ -43,7 +62,7 @@ export const DEFAULT_STAGE_POLICIES: Readonly<Record<'assets_failed' | 'script_f
     retryableTo: 'assets_ready',
     maxAttempts: 3,
     cooldownMinutes: 5,
-    structural: ['Asset manifest not found', 'Asset validation failed'],
+    structural: [MISSING_MANIFEST_FOR_SCRIPT, 'Asset validation failed'],
   },
   video_failed: {
     retryableTo: 'script_ready',
@@ -51,8 +70,8 @@ export const DEFAULT_STAGE_POLICIES: Readonly<Record<'assets_failed' | 'script_f
     cooldownMinutes: 60,
     structural: [
       FFMPEG_HALT_SUBSTRING,
-      'Missing manifest file on disk',
-      'Missing script file on disk',
+      MISSING_MANIFEST_FOR_VIDEO,
+      MISSING_SCRIPT_FOR_VIDEO,
       'Input validation failed',
     ],
   },

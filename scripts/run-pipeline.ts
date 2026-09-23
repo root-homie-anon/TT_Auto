@@ -22,9 +22,9 @@ import { getProjectRoot, loadConfig, validateEnvironment } from '../src/shared/c
 import { acquireLock, releaseLock, getLockInfo } from '../src/shared/lock.js';
 import {
   DEFAULT_STAGE_POLICIES,
-  hasFfmpegHalt,
   retryOverridesFromConfig,
 } from '../src/shared/retry-policy.js';
+import { selectRetryCandidates } from '../src/shared/retry-runner.js';
 
 function printSummary(stats: {
   elapsed: string;
@@ -106,11 +106,13 @@ async function main(): Promise<void> {
     if (retryable.length === 0) {
       console.log('[retry-sweep] No products eligible for retry');
     } else {
-      // Check for ffmpeg stage-wide halt: if any video_failed product's latest FailRecord
-      // contains the ffmpeg-missing signature, log and skip all video_failed retries.
-      const ffmpegHalt = hasFfmpegHalt(retryable);
+      // The ffmpeg stage-wide halt and the eligible-set narrowing are the same
+      // decision `run-retry.ts` makes, so both runners ask the one function —
+      // which is what makes "both agree on what retryable means" true rather
+      // than a thing two copies of the logic are supposed to keep doing.
+      const { selected, ffmpegHalted } = selectRetryCandidates({ eligible: retryable });
 
-      if (ffmpegHalt) {
+      if (ffmpegHalted) {
         console.error('[retry-sweep] ffmpeg not installed or not in PATH — skipping all video_failed retries. Fix ffmpeg installation before re-running.');
         appendError({
           timestamp: sweepNow.toISOString(),
@@ -120,10 +122,7 @@ async function main(): Promise<void> {
         });
       }
 
-      for (const product of retryable) {
-        // Skip video_failed products when ffmpeg halt is active
-        if (ffmpegHalt && product.status === 'video_failed') continue;
-
+      for (const product of selected) {
         const fromState = product.status as keyof typeof DEFAULT_STAGE_POLICIES;
         const policy = DEFAULT_STAGE_POLICIES[fromState];
         const toState = policy.retryableTo;
@@ -147,7 +146,7 @@ async function main(): Promise<void> {
         });
       }
 
-      console.log(`[retry-sweep] Reset ${retryable.filter((p) => !(ffmpegHalt && p.status === 'video_failed')).length} product(s) for retry`);
+      console.log(`[retry-sweep] Reset ${selected.length} product(s) for retry`);
     }
 
     // Step 1: Research
