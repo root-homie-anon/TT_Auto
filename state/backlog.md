@@ -88,6 +88,28 @@ Deferred until revenue milestone. No backlog items yet.
 ## Done
 
 
+### A product category outside the union either crashed opaquely or sent the model a prompt reading "undefined" — 2026-09-24 (autonomous cron)
+
+`scriptwriter/prompt-builder.ts` was the measured branch floor of `src/` (**56.25%, instrumented not grepped**), and the uncovered region was three of the four arms of `getFormatInstructions` — the text that tells the model what kind of video to write. Following it upstream found the actual defect one file over, in a function reporting **100% coverage**.
+
+**`selectFormat` was a bare `FORMAT_MAP[category]`.** `category` reaches it from `readProductQueue`, which is `JSON.parse(raw) as QueuedProduct[]` with **no validation** (`shared/state.ts:30`), so at runtime it is whatever string sits in `product-queue.json`. Probed directly before anything was changed:
+
+| `category` | result |
+|---|---|
+| `'supplements'` | `format=voiceover duration=20` |
+| `'Supplements'`, `'skincare'`, `''`, missing | **`TypeError: Cannot destructure property 'format'`** |
+| `'constructor'`, `'toString'`, `'valueOf'`, `'__proto__'` | **no error** — `format=undefined duration=undefined` |
+
+So two distinct failures. A misspelled or absent category crashes `writeScript` at its first line with a message naming neither the product nor the category. A category named after an `Object.prototype` member does not crash at all: the lookup is answered from the prototype, destructures to two `undefined`s, and the pipeline goes on to build a prompt reading `## Video Format: undefined`, `Target duration: undefined seconds` and `undefined` where the format instructions belong — then sends it to the model and saves a script with `format: undefined`. **`format-selector.test.ts` had six tests, one per valid category, and reported 100% coverage of the file; the whole defect lives in the keys nobody listed.** This is the same shape as the CashEdge prototype-member defect found the same day, reached the same way — an unvalidated string used as a key into an object literal.
+
+**`getFormatInstructions` had no `default`.** A switch over a closed union type-checks without one, which is exactly the hazard: `format` comes from the same unvalidated queue JSON, and a value outside the union fell through to `undefined`, which the template interpolates as the literal text "undefined". Now an exhaustiveness guard (`const unreachable: never = format`) that throws, so the union growing is a compile error rather than a silent prompt.
+
+**The fix hard-fails rather than defaulting,** matching how this codebase already treats an unknown generator slug (D3a/D3c: "a typo'd fallback silently reading as 'no fallback' is the same config-lies failure §6 rejects"). Quietly substituting `general-health` would produce a video of the wrong format for a product whose category nobody noticed was wrong.
+
+**Verified:** 17 tests added (11 on `selectFormat`'s unlisted keys including an `it.each` over five inherited members, 6 on the format arms and the out-of-union rejection). `prompt-builder.ts` **86.95% stmts / 56.25% branch → 100% / 76.47%**; suite **1371 → 1388 passing across 60 files**; `tsc --noEmit` exit 0 on both root and dashboard. Mutation-checked: replacing the `Object.hasOwn` guard with `if (false)` fails exactly the 10 new `selectFormat` tests, and restoring the `default` arm to `return undefined` fails exactly the 2 out-of-union prompt tests. Source restored by `cp` from pre-mutation copies and re-verified green.
+
+**Not fixed, deliberately:** `readProductQueue` still returns unvalidated JSON, and this only guards the two consumers reached from the floor. Every other field on `QueuedProduct` has the same standing — a validator at the read boundary is the general fix and is its own item.
+
 ### The analyst's avoid list was ignored unless it also named a high performer — 2026-09-24 (autonomous cron)
 
 `selectKeywordsForRun` (`src/researcher/index.ts`) read both analyst category lists inside one branch guarded by `signals.highPerformingCategories.length > 0`. Lines 39-42 were the only uncovered region in the file — measured with `vitest run --coverage`, not grepped — and both defects were in it.

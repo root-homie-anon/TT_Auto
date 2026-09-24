@@ -196,3 +196,65 @@ describe('buildScriptPrompt — hook pattern injection', () => {
     expect(injectionPos).toBeLessThan(criticalRulesPos);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Format-specific instructions
+//
+// getFormatInstructions was the measured branch floor of src/ (56.25%): only the
+// 'voiceover' arm had ever run. The other three arms are what the model is told
+// to produce, so a silently wrong one is a silently wrong video.
+// ---------------------------------------------------------------------------
+
+describe('buildScriptPrompt — format-specific instructions', () => {
+  it('tells a voiceover video to narrate the whole thing', () => {
+    const prompt = buildScriptPrompt(makeManifest(), 'voiceover', CATEGORY, DURATION, null);
+
+    expect(prompt).toContain('- Write a voiceover script that narrates the full video');
+  });
+
+  it('tells a demo video to focus overlays on the product in action', () => {
+    const prompt = buildScriptPrompt(makeManifest(), 'demo', CATEGORY, DURATION, null);
+
+    expect(prompt).toContain('- Focus overlays on showing the product in action');
+  });
+
+  it('tells a hook-text video to use no voiceover', () => {
+    const prompt = buildScriptPrompt(makeManifest(), 'hook-text', CATEGORY, DURATION, null);
+
+    expect(prompt).toContain('- NO voiceover — text-only with ambient/calm visuals');
+  });
+
+  it('tells a before-after video to narrate a transformation', () => {
+    const prompt = buildScriptPrompt(
+      makeManifest(),
+      'voiceover-before-after',
+      CATEGORY,
+      DURATION,
+      null,
+    );
+
+    expect(prompt).toContain('- Write a voiceover narrating a transformation story');
+  });
+
+  it('states the format it was given', () => {
+    const prompt = buildScriptPrompt(makeManifest(), 'hook-text', CATEGORY, DURATION, null);
+
+    expect(prompt).toContain('## Video Format: hook-text');
+  });
+
+  // The switch type-checked without a default, so a format outside the union fell
+  // through to `undefined` and the template interpolated the literal text
+  // "undefined" as the model's format instructions. `format` reaches here from the
+  // same unvalidated queue JSON as `category`.
+  it('refuses a format outside the union instead of instructing the model to do "undefined"', () => {
+    expect(() =>
+      buildScriptPrompt(makeManifest(), 'slideshow' as VideoFormat, CATEGORY, DURATION, null),
+    ).toThrow(/unknown video format/);
+  });
+
+  it('refuses a missing format', () => {
+    expect(() =>
+      buildScriptPrompt(makeManifest(), undefined as unknown as VideoFormat, CATEGORY, DURATION, null),
+    ).toThrow(/unknown video format/);
+  });
+});

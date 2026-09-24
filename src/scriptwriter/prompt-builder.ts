@@ -139,5 +139,15 @@ function getFormatInstructions(format: VideoFormat): string {
 - Include overlays for "before" and "after" states
 - Focus on measurable or visible results
 - Structure: hook → before state → product intro → after state → social proof → CTA`;
+
+    // A switch over a closed union type-checks without a default, and that is
+    // exactly the hazard: `format` reaches here from unvalidated queue JSON, and
+    // a value outside the union fell through to `undefined`, which the template
+    // below interpolates as the literal text "undefined" and sends to the model.
+    // The `never` assignment keeps this honest if the union ever grows.
+    default: {
+      const unreachable: never = format;
+      throw new Error(`unknown video format ${JSON.stringify(unreachable)}`);
+    }
   }
 }
