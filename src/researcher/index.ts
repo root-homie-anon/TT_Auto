@@ -34,15 +34,25 @@ function selectKeywordsForRun(): string[] {
   const signals = readAnalystSignals();
   const allCategories = Object.keys(HEALTH_SEARCH_KEYWORDS);
 
-  let prioritizedCategories: string[];
-  if (signals && signals.highPerformingCategories.length > 0) {
-    const highPerf = signals.highPerformingCategories as string[];
-    const avoid = new Set(signals.avoidCategories as string[]);
-    const remaining = allCategories.filter((c) => !highPerf.includes(c) && !avoid.has(c));
-    prioritizedCategories = [...highPerf, ...remaining];
-  } else {
-    prioritizedCategories = allCategories;
-  }
+  // Both lists arrive from analyst-signals.json, so neither is guaranteed to
+  // name a real category. Own-property membership is the check: a value like
+  // `constructor` resolves through Object.prototype to a function, which the
+  // truthiness guard on the lookup below would wave through.
+  const isKnown = (category: string): boolean =>
+    Object.hasOwn(HEALTH_SEARCH_KEYWORDS, category);
+  const highPerf: string[] = (signals?.highPerformingCategories ?? []).filter(isKnown);
+  const avoid = new Set<string>((signals?.avoidCategories ?? []).filter(isKnown));
+
+  // The avoid list stands on its own. It used to be read only when the analyst
+  // had also named a high performer, so a run that found something to stay away
+  // from but nothing outstanding searched every category as if no signal
+  // existed — the penalty in applySignalAdjustments was the only thing left
+  // honouring it, after the search had already been paid for.
+  const remaining = allCategories.filter((c) => !highPerf.includes(c) && !avoid.has(c));
+  // Avoiding everything is a signal to re-weight, not an instruction to search
+  // nothing; a run that selects no keywords produces no products and no error.
+  const prioritizedCategories =
+    highPerf.length + remaining.length > 0 ? [...highPerf, ...remaining] : allCategories;
 
   const selected: string[] = [];
   for (const category of prioritizedCategories) {

@@ -62,7 +62,7 @@ vi.mock('../../shared/state.js', () => ({
 }));
 
 import { runResearcher, logSignalStatus } from '../index.js';
-import { getCategoryForKeyword } from '../search-keywords.js';
+import { getCategoryForKeyword, HEALTH_SEARCH_KEYWORDS } from '../search-keywords.js';
 
 // ---------------------------------------------------------------------------
 // Factories — mirror the SCSearchProduct / details shapes from scorer.test.ts.
@@ -322,5 +322,131 @@ describe('logSignalStatus', () => {
     } as unknown as import('../../shared/types.js').AnalystSignals;
     logSignalStatus(fresh);
     expect(mockAppendError).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Keyword selection from analyst signals.
+//
+// selectKeywordsForRun is private, so these drive it the way the pipeline does
+// — through runResearcher — and read back which keywords reached the search
+// client. Two keywords are taken per category and the loop stops at ten, so
+// only the first five prioritised categories are ever searched; that is what
+// makes "was it searched" and "was it searched first" both observable.
+// ---------------------------------------------------------------------------
+
+/** Every category whose keywords reached the search client, in first-seen order. */
+function searchedCategories(): string[] {
+  const seen: string[] = [];
+  for (const [keyword] of mockSearchProducts.mock.calls as [string][]) {
+    const category = getCategoryForKeyword(keyword);
+    if (!seen.includes(category)) seen.push(category);
+  }
+  return seen;
+}
+
+function makeSignals(
+  overrides: Partial<import('../../shared/types.js').AnalystSignals> = {},
+): import('../../shared/types.js').AnalystSignals {
+  return {
+    updatedAt: new Date().toISOString(),
+    contributingVideoCount: 10,
+    highPerformingCategories: [],
+    avoidCategories: [],
+    winningFormats: [],
+    winningHookPatterns: [],
+    minCommissionRateThreshold: 0,
+    notes: '',
+    ...overrides,
+  } as unknown as import('../../shared/types.js').AnalystSignals;
+}
+
+describe('keyword selection from analyst signals', () => {
+  it('searches a high-performing category before the rest', async () => {
+    mockReadAnalystSignals.mockReturnValue(
+      makeSignals({ highPerformingCategories: ['sleep-wellness'] as never }),
+    );
+
+    await runResearcher();
+
+    expect(searchedCategories()[0]).toBe('sleep-wellness');
+  });
+
+  it('leaves an avoided category out of a run that also named a high performer', async () => {
+    mockReadAnalystSignals.mockReturnValue(
+      makeSignals({
+        highPerformingCategories: ['sleep-wellness'] as never,
+        avoidCategories: ['supplements'] as never,
+      }),
+    );
+
+    await runResearcher();
+
+    expect(searchedCategories()).not.toContain('supplements');
+  });
+
+  // The avoid list used to be read only inside the branch guarded by
+  // `highPerformingCategories.length > 0`, so an analyst run that found
+  // something to stay away from but nothing outstanding was ignored entirely.
+  it('leaves an avoided category out of a run that named no high performer', async () => {
+    mockReadAnalystSignals.mockReturnValue(
+      makeSignals({ avoidCategories: ['supplements'] as never }),
+    );
+
+    await runResearcher();
+
+    expect(searchedCategories()).not.toContain('supplements');
+  });
+
+  it('still searches the categories the analyst did not flag', async () => {
+    mockReadAnalystSignals.mockReturnValue(
+      makeSignals({ avoidCategories: ['supplements'] as never }),
+    );
+
+    await runResearcher();
+
+    expect(searchedCategories().length).toBeGreaterThan(0);
+  });
+
+  // Signals are a JSON file, so a category name is whatever is written there.
+  // `HEALTH_SEARCH_KEYWORDS['constructor']` is a function, which the truthiness
+  // guard on the lookup accepts and the spread that follows cannot iterate.
+  it('ignores a high-performing category that is an Object.prototype member', async () => {
+    mockReadAnalystSignals.mockReturnValue(
+      makeSignals({ highPerformingCategories: ['constructor'] as never }),
+    );
+
+    await expect(runResearcher()).resolves.toBeDefined();
+  });
+
+  it('ignores an avoided category that is an Object.prototype member', async () => {
+    mockReadAnalystSignals.mockReturnValue(
+      makeSignals({ avoidCategories: ['__proto__'] as never }),
+    );
+
+    await expect(runResearcher()).resolves.toBeDefined();
+  });
+
+  it('searches every real category when the only named one is not real', async () => {
+    mockReadAnalystSignals.mockReturnValue(
+      makeSignals({ highPerformingCategories: ['toString'] as never }),
+    );
+
+    await runResearcher();
+
+    expect(searchedCategories()).toContain('supplements');
+  });
+
+  // Avoiding everything is a signal to re-weight, not an instruction to idle.
+  it('falls back to every category when the analyst avoids all of them', async () => {
+    mockReadAnalystSignals.mockReturnValue(
+      makeSignals({
+        avoidCategories: Object.keys(HEALTH_SEARCH_KEYWORDS) as never,
+      }),
+    );
+
+    await runResearcher();
+
+    expect(mockSearchProducts).toHaveBeenCalled();
   });
 });
