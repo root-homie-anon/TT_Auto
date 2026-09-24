@@ -163,7 +163,17 @@ const STALENESS_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
  */
 export function isSignalsFresh(signals: AnalystSignals | null | undefined): boolean {
   if (signals == null) return false;
-  const age = Date.now() - new Date(signals.updatedAt).getTime();
+
+  // `updatedAt` comes straight off analyst-signals.json with no validation, and
+  // an absent or unparseable value makes `new Date(...).getTime()` NaN. Every
+  // comparison against NaN is false, so the staleness test below would let such
+  // signals through as fresh — the opposite of what it exists to do, and the
+  // likeliest shape for the "older file format" the caller already guards fields
+  // against. An age we cannot compute is not an age under 14 days.
+  const updatedAtMs = new Date(signals.updatedAt).getTime();
+  if (!Number.isFinite(updatedAtMs)) return false;
+
+  const age = Date.now() - updatedAtMs;
   if (age >= STALENESS_MS) return false;
   if ((signals.contributingVideoCount ?? 0) < 3) return false;
   return true;

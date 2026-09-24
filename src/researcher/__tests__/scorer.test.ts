@@ -447,3 +447,273 @@ describe('meetsMinimumCriteria', () => {
     expect(meetsMinimumCriteria(79, 70)).toBe(false);
   });
 });
+
+/**
+ * `scorer.ts` was the measured branch floor in this repo (75.5%, 80/106 —
+ * instrumented, not grepped). The uncovered region was not scattered: it was
+ * almost every rung of the four threshold ladders plus the freshness gate, and
+ * a real defect was living in the gate.
+ */
+describe('isSignalsFresh — freshness gate', () => {
+  it('trusts signals updated just now', () => {
+    expect(isSignalsFresh(makeSignals())).toBe(true);
+  });
+
+  it('rejects null signals', () => {
+    expect(isSignalsFresh(null)).toBe(false);
+  });
+
+  it('rejects undefined signals', () => {
+    expect(isSignalsFresh(undefined)).toBe(false);
+  });
+
+  it('rejects signals older than the 14-day staleness window', () => {
+    const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+    expect(isSignalsFresh(makeSignals({ updatedAt: old }))).toBe(false);
+  });
+
+  it('rejects signals exactly at the staleness boundary', () => {
+    const at = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+    expect(isSignalsFresh(makeSignals({ updatedAt: at }))).toBe(false);
+  });
+
+  it('trusts signals just inside the staleness boundary', () => {
+    const inside = new Date(Date.now() - (14 * 24 * 60 * 60 * 1000 - 60_000)).toISOString();
+    expect(isSignalsFresh(makeSignals({ updatedAt: inside }))).toBe(true);
+  });
+
+  it('rejects signals with fewer than 3 contributing videos', () => {
+    expect(isSignalsFresh(makeSignals({ contributingVideoCount: 2 }))).toBe(false);
+  });
+
+  it('trusts signals at exactly 3 contributing videos', () => {
+    expect(isSignalsFresh(makeSignals({ contributingVideoCount: 3 }))).toBe(true);
+  });
+
+  // `updatedAt` is read straight off analyst-signals.json with no validation.
+  // `new Date('garbage').getTime()` is NaN, and `NaN >= STALENESS_MS` is false,
+  // so the staleness check used to pass these through as FRESH.
+  it('rejects signals whose updatedAt cannot be parsed', () => {
+    expect(isSignalsFresh(makeSignals({ updatedAt: 'not-a-date' }))).toBe(false);
+  });
+
+  it('rejects signals whose updatedAt is an empty string', () => {
+    expect(isSignalsFresh(makeSignals({ updatedAt: '' }))).toBe(false);
+  });
+
+  // The likeliest real shape: an older-format file that has no `updatedAt` at
+  // all. The caller already defends individual fields against exactly this.
+  it('rejects signals with no updatedAt field at all', () => {
+    expect(
+      isSignalsFresh(makeSignals({ updatedAt: undefined as unknown as string })),
+    ).toBe(false);
+  });
+
+  // An unparseable date must not be rescued by a healthy video count — the two
+  // conditions are independent and the gate needs both.
+  it('rejects an unparseable updatedAt even with a healthy contributing count', () => {
+    expect(
+      isSignalsFresh(makeSignals({ updatedAt: 'garbage', contributingVideoCount: 99 })),
+    ).toBe(false);
+  });
+});
+
+describe('applySignalAdjustments — with an unparseable updatedAt', () => {
+  // The gate is shared: scoring reads it here, and the script prompt reads it in
+  // scriptwriter/prompt-builder.ts. Both trusted corrupt signals before the fix.
+  it('leaves the base score untouched rather than applying a category cap', () => {
+    const signals = makeSignals({
+      updatedAt: 'not-a-date',
+      avoidCategories: ['health' as ProductCategory],
+    });
+    const product = makeQueuedProduct({ category: 'health' as ProductCategory });
+
+    expect(applySignalAdjustments(90, product, signals)).toBe(90);
+  });
+
+  it('leaves the base score untouched rather than applying a commission floor', () => {
+    const signals = makeSignals({ updatedAt: '', minCommissionRateThreshold: 0.5 });
+    const product = makeQueuedProduct({ commissionRate: 0.01 });
+
+    expect(applySignalAdjustments(80, product, signals)).toBe(80);
+  });
+
+  it('leaves the base score untouched rather than applying a category boost', () => {
+    const signals = makeSignals({
+      updatedAt: 'garbage',
+      highPerformingCategories: ['health' as ProductCategory],
+    });
+    const product = makeQueuedProduct({ category: 'health' as ProductCategory });
+
+    expect(applySignalAdjustments(70, product, signals)).toBe(70);
+  });
+});
+
+describe('scoreProduct — threshold ladders', () => {
+  const velocity: Array<[number, number]> = [
+    [50_000, 100],
+    [20_000, 90],
+    [10_000, 80],
+    [5_000, 70],
+    [2_000, 60],
+    [1_000, 50],
+    [500, 40],
+    [100, 25],
+    [10, 15],
+    [0, 5],
+  ];
+
+  it.each(velocity)('scores sold_count %i as velocity %i', (sold, expected) => {
+    const product = makeSearchProduct({ sold_info: { sold_count: sold } });
+    const { breakdown } = scoreProduct({ searchProduct: product, details: null });
+    expect(breakdown.salesVelocity).toBe(expected);
+  });
+
+  // Review count is a confidence multiplier on the rating, so each tier has to
+  // be pinned separately — a 5.0 rating with 4 reviews is not a 100.
+  const confidence: Array<[number, number]> = [
+    [5, 60],
+    [25, 80],
+    [75, 90],
+    [150, 100],
+  ];
+
+  it.each(confidence)(
+    'scales a perfect rating with %i reviews to %i',
+    (reviewCount, expected) => {
+      const product = makeSearchProduct({ rate_info: { score: 5, review_count: reviewCount } });
+      const { breakdown } = scoreProduct({ searchProduct: product, details: null });
+      expect(breakdown.shopPerformance).toBe(expected);
+    },
+  );
+
+  it('scores shop performance 0 when there is a rating but no reviews', () => {
+    const product = makeSearchProduct({ rate_info: { score: 4.8, review_count: 0 } });
+    const { breakdown } = scoreProduct({ searchProduct: product, details: null });
+    expect(breakdown.shopPerformance).toBe(0);
+  });
+
+  it('scores shop performance 0 when there are reviews but no rating', () => {
+    const product = makeSearchProduct({ rate_info: { score: 0, review_count: 500 } });
+    const { breakdown } = scoreProduct({ searchProduct: product, details: null });
+    expect(breakdown.shopPerformance).toBe(0);
+  });
+
+  it('prefers the detail rating over the search rating', () => {
+    const product = makeSearchProduct({ rate_info: { score: 1, review_count: 500 } });
+    const details = makeDetails({
+      product_detail_review: { product_rating: 5, review_count: 500, review_items: [] },
+    });
+    const { breakdown } = scoreProduct({ searchProduct: product, details });
+    expect(breakdown.shopPerformance).toBe(100);
+  });
+});
+
+describe('scoreProduct — asset availability', () => {
+  function withImages(n: number): SCProductDetailResponse {
+    return makeDetails({
+      product_base: {
+        title: 'Test',
+        images: Array.from({ length: n }, () => ({
+          height: 800,
+          width: 800,
+          url_list: ['https://example.com/i.jpg'],
+        })),
+      },
+    });
+  }
+
+  const tiers: Array<[number, number]> = [
+    [0, 0],
+    [1, 20],
+    [3, 40],
+    [5, 50],
+    [9, 50],
+  ];
+
+  it.each(tiers)('scores %i images as %i', (imageCount, expected) => {
+    const { breakdown } = scoreProduct({
+      searchProduct: makeSearchProduct(),
+      details: withImages(imageCount),
+    });
+    expect(breakdown.assetAvailability).toBe(expected);
+  });
+
+  it('adds 20 for the presence of related videos', () => {
+    const details = withImages(5);
+    details.related_videos = [{ play_count: '1000', like_count: '10' } as never];
+    const { breakdown } = scoreProduct({ searchProduct: makeSearchProduct(), details });
+    expect(breakdown.assetAvailability).toBe(70);
+  });
+
+  // Absent details score 30 — higher than details that confirm zero assets.
+  // Pinned because it is a deliberate benefit-of-the-doubt, easy to "fix" by
+  // accident into a 0 and change which products get queued.
+  it('scores 30 when details are absent entirely', () => {
+    const { breakdown } = scoreProduct({ searchProduct: makeSearchProduct(), details: null });
+    expect(breakdown.assetAvailability).toBe(30);
+  });
+});
+
+describe('scoreProduct — video engagement', () => {
+  function withVideos(plays: number, likes: number): SCProductDetailResponse {
+    return makeDetails({
+      related_videos: [
+        { play_count: String(plays), like_count: String(likes) } as never,
+      ],
+    });
+  }
+
+  it('scores 0 when there are no related videos', () => {
+    const { breakdown } = scoreProduct({
+      searchProduct: makeSearchProduct(),
+      details: makeDetails({ related_videos: [] }),
+    });
+    expect(breakdown.videoEngagement).toBe(0);
+  });
+
+  // playScore ladder at 60% weight, engagement ladder at 40%.
+  const plays: Array<[number, number]> = [
+    [1_000_000, 100],
+    [500_000, 85],
+    [100_000, 70],
+    [50_000, 55],
+    [10_000, 40],
+    [1_000, 25],
+    [100, 10],
+  ];
+
+  it.each(plays)('weights %i average plays as play-score %i', (play, playScore) => {
+    // 10% engagement rate pins the engagement half at 100, isolating the ladder.
+    const { breakdown } = scoreProduct({
+      searchProduct: makeSearchProduct(),
+      details: withVideos(play, Math.round(play * 0.1)),
+    });
+    expect(breakdown.videoEngagement).toBe(Math.round(playScore * 0.6 + 100 * 0.4));
+  });
+
+  const engagement: Array<[number, number]> = [
+    [0.10, 100],
+    [0.05, 75],
+    [0.03, 50],
+    [0.01, 30],
+    [0.001, 10],
+  ];
+
+  it.each(engagement)('weights a %f engagement rate as %i', (rate, engScore) => {
+    const play = 1_000_000;
+    const { breakdown } = scoreProduct({
+      searchProduct: makeSearchProduct(),
+      details: withVideos(play, Math.round(play * rate)),
+    });
+    expect(breakdown.videoEngagement).toBe(Math.round(100 * 0.6 + engScore * 0.4));
+  });
+
+  it('treats zero plays as zero engagement rather than dividing by zero', () => {
+    const { breakdown } = scoreProduct({
+      searchProduct: makeSearchProduct(),
+      details: withVideos(0, 50),
+    });
+    expect(breakdown.videoEngagement).toBe(Math.round(10 * 0.6 + 10 * 0.4));
+  });
+});
