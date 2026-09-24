@@ -85,10 +85,46 @@ export function acquireLock(label: string): boolean {
         return false;
       }
     }
+
+    // Either the lock was reclaimed as stale, or its pid line is unparseable and
+    // it cannot identify an owner. Both mean this file is no longer a lock, so
+    // remove it and let the exclusive create below decide who gets the next one.
+    try {
+      unlinkSync(path);
+    } catch {
+      // Another process removed it first — that is the outcome we wanted, and
+      // the exclusive create below still arbitrates who actually takes it.
+    }
   }
 
-  writeFileSync(path, `${process.pid}\n${label}\n${new Date().toISOString()}`, 'utf-8');
+  // Exclusive create ('wx'): every path above only tells us the lock was free a
+  // moment ago. Two runs starting together — the pipeline and a retry from the
+  // same cron minute — both saw no lock, and an unconditional write let both
+  // believe they held it and share the state files. The kernel decides instead,
+  // and the loser reads EEXIST.
+  try {
+    writeFileSync(path, `${process.pid}\n${label}\n${new Date().toISOString()}`, {
+      encoding: 'utf-8',
+      flag: 'wx',
+    });
+  } catch (err: unknown) {
+    if (isFileExistsError(err)) {
+      console.log('[lock] Lost the race to create the lock file. Blocking.');
+      return false;
+    }
+    throw err;
+  }
+
   return true;
+}
+
+/** True when a write failed because the target already exists (flag: 'wx'). */
+function isFileExistsError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as NodeJS.ErrnoException).code === 'EEXIST'
+  );
 }
 
 export function releaseLock(): void {
