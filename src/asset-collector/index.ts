@@ -213,9 +213,19 @@ export async function collectAssets(product: QueuedProduct): Promise<AssetManife
   }
 
   if (savedImages.length < MIN_IMAGES) {
-    console.log(
-      `[asset-collector] Only downloaded ${savedImages.length}/${MIN_IMAGES} images — skipping`,
-    );
+    const message = `Image downloads fell short: ${savedImages.length}/${MIN_IMAGES} of ${images.length} available`;
+    console.log(`[asset-collector] ${message} — skipping`);
+    // Every failure exit must record its own reason: collectAllAssets derives the
+    // FailRecord from the errors this attempt appended, and the retry policy reads
+    // that string. Note this is deliberately NOT worded "Insufficient images" —
+    // that is a §6 structural signature for a listing that cannot supply enough
+    // images, and a download that failed is transient and should be retried.
+    appendError({
+      timestamp: new Date().toISOString(),
+      agent: 'asset-collector',
+      message,
+      productId: product.tiktokShopId,
+    });
     return null;
   }
 
@@ -292,6 +302,13 @@ export async function collectAllAssets(): Promise<void> {
   console.log(`[asset-collector] Processing ${pendingProducts.length} products`);
 
   for (const product of pendingProducts) {
+    // High-water mark on the error log, so the reason attributed below can only be
+    // one THIS attempt appended. errors.json is retained for 7 days, so an
+    // unbounded search would silently copy an earlier attempt's message onto this
+    // failure — and the retry policy decides structural-vs-transient by matching
+    // signatures against that string, so a stale 'Insufficient images' would
+    // permanently exclude a product whose real failure was a transient download.
+    const errorsBefore = readErrors().length;
     const manifest = await collectAssets(product);
 
     const currentQueue = readProductQueue();
@@ -302,9 +319,9 @@ export async function collectAllAssets(): Promise<void> {
         updated.status = 'assets_ready';
       } else {
         updated.status = 'assets_failed';
-        // Find the most recent error written for this product during collectAssets
-        const allErrors = readErrors();
-        const latestError = [...allErrors]
+        // The most recent error THIS attempt wrote for this product.
+        const latestError = readErrors()
+          .slice(errorsBefore)
           .reverse()
           .find((e) => e.productId === product.tiktokShopId && e.agent === 'asset-collector');
         const failRecord: FailRecord = {

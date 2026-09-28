@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { QueuedProduct } from '../../shared/types.js';
+import { isStructuralFailure } from '../../shared/retry-policy.js';
+import type { FailRecord, PipelineError, QueuedProduct } from '../../shared/types.js';
 import type { SCProductDetailResponse } from '../../shared/scrape-creators-client.js';
 
 // ---------------------------------------------------------------------------
@@ -148,12 +149,46 @@ function lastWrittenQueue(): QueuedProduct[] {
   return call[0] as QueuedProduct[];
 }
 
+/** The FailRecord collectAllAssets appended for the single product under test. */
+function lastFailRecord(): FailRecord {
+  const record = lastWrittenQueue()[0]?.failHistory?.at(-1);
+  if (!record) throw new Error('no FailRecord was appended');
+  return record;
+}
+
+/**
+ * In-memory stand-in for state/errors.json, so appendError is actually visible to
+ * readErrors. The real log persists across attempts, which is the whole reason
+ * collectAllAssets has to bound its search to the current attempt — a mock that
+ * returns a fixed array cannot express that.
+ */
+let errorLog: PipelineError[] = [];
+
+/** An error left behind by an EARLIER attempt, already on disk before this run. */
+function seedPriorError(message: string): void {
+  errorLog.push({
+    timestamp: '2026-07-06T00:00:00.000Z',
+    agent: 'asset-collector',
+    message,
+    productId: 'shop-1',
+  });
+}
+
+/** Every image download fails, so the listing supplies enough images but none land. */
+function failAllDownloads(): void {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, arrayBuffer: async () => new ArrayBuffer(0) })));
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   mockExistsSync.mockReturnValue(true); // dirs "exist" → no mkdir needed
-  mockReadErrors.mockReturnValue([]);
+  errorLog = [];
+  mockReadErrors.mockImplementation(() => errorLog);
+  mockAppendError.mockImplementation((error: PipelineError) => {
+    errorLog.push(error);
+  });
   mockGetProductDetails.mockResolvedValue(makeDetails());
   // Default fetch: a successful binary download.
   vi.stubGlobal(
@@ -206,11 +241,18 @@ describe('collectAssets — image gate', () => {
     );
   });
 
-  it('returns null without an error when downloads leave fewer than 3 saved images', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false })));
+  it('returns null when downloads leave fewer than 3 saved images', async () => {
+    failAllDownloads();
     const result = await collectAssets(makeProduct());
     expect(result).toBeNull();
-    expect(mockAppendError).not.toHaveBeenCalled();
+  });
+
+  it('records the download shortfall rather than leaving the reason to be guessed', async () => {
+    failAllDownloads();
+    await collectAssets(makeProduct());
+    expect(mockAppendError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('Image downloads fell short') }),
+    );
   });
 });
 
@@ -309,14 +351,6 @@ describe('collectAllAssets — orchestration', () => {
         product_base: { title: 'Sleep Support Melatonin', images: makeImages(2) },
       } as Partial<SCProductDetailResponse>),
     );
-    mockReadErrors.mockReturnValue([
-      {
-        timestamp: '2026-07-07T00:00:00.000Z',
-        agent: 'asset-collector',
-        message: 'Insufficient images: 2/3',
-        productId: 'shop-1',
-      },
-    ]);
     mockReadProductQueue.mockReturnValue([
       makeProduct({
         failHistory: [
@@ -325,9 +359,7 @@ describe('collectAllAssets — orchestration', () => {
       }),
     ]);
     await collectAllAssets();
-    const failed = lastWrittenQueue()[0]!;
-    expect(failed.status).toBe('assets_failed');
-    expect(failed.failHistory?.at(-1)?.attempt).toBe(2);
+    expect(lastFailRecord().attempt).toBe(2);
   });
 
   it('carries the latest asset-collector error message into the fail record', async () => {
@@ -336,22 +368,71 @@ describe('collectAllAssets — orchestration', () => {
         product_base: { title: 'Sleep Support Melatonin', images: makeImages(2) },
       } as Partial<SCProductDetailResponse>),
     );
-    mockReadErrors.mockReturnValue([
-      {
-        timestamp: '2026-07-07T00:00:00.000Z',
-        agent: 'asset-collector',
-        message: 'Insufficient images: 2/3',
-        productId: 'shop-1',
-      },
-    ]);
     mockReadProductQueue.mockReturnValue([makeProduct()]);
     await collectAllAssets();
-    expect(lastWrittenQueue()[0]?.failHistory?.at(-1)?.error).toBe('Insufficient images: 2/3');
+    expect(lastFailRecord().error).toBe('Insufficient images: 2/3');
   });
 
   it('does not write the queue when the product is gone from the re-read queue', async () => {
     mockReadProductQueue.mockReturnValueOnce([makeProduct()]).mockReturnValue([]);
     await collectAllAssets();
     expect(mockWriteProductQueue).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// collectAllAssets — the failure reason must come from THIS attempt
+//
+// The reason string is not cosmetic: getRetryableProducts feeds the latest
+// FailRecord's `error` to isStructuralFailure, which decides whether the product
+// is ever retried. errors.json is retained for 7 days, so attributing a failure
+// from an unbounded search of it can copy an old attempt's reason onto a new
+// failure and flip that decision.
+// ---------------------------------------------------------------------------
+
+describe('collectAllAssets — failure attribution', () => {
+  it('records why the image downloads fell short', async () => {
+    failAllDownloads();
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await collectAllAssets();
+    expect(lastFailRecord().error).toBe('Image downloads fell short: 0/3 of 5 available');
+  });
+
+  it('does not inherit an earlier attempt’s failure reason', async () => {
+    seedPriorError('Insufficient images: 2/3');
+    failAllDownloads();
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await collectAllAssets();
+    expect(lastFailRecord().error).not.toContain('Insufficient images');
+  });
+
+  it('leaves a failed download retryable rather than structural', async () => {
+    seedPriorError('Insufficient images: 2/3');
+    failAllDownloads();
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await collectAllAssets();
+    expect(isStructuralFailure('assets_failed', lastFailRecord().error)).toBe(false);
+  });
+
+  it('still classifies a listing that cannot supply enough images as structural', async () => {
+    mockGetProductDetails.mockResolvedValue(
+      makeDetails({
+        product_base: { title: 'Sleep Support Melatonin', images: makeImages(2) },
+      } as Partial<SCProductDetailResponse>),
+    );
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await collectAllAssets();
+    expect(isStructuralFailure('assets_failed', lastFailRecord().error)).toBe(true);
+  });
+
+  it('says the reason is unknown when this attempt recorded none', async () => {
+    seedPriorError('Insufficient images: 2/3');
+    // Models a future failure exit that forgets to appendError: the fallback must
+    // say so rather than quietly presenting the prior attempt's reason as this one's.
+    mockAppendError.mockImplementation(() => undefined);
+    failAllDownloads();
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await collectAllAssets();
+    expect(lastFailRecord().error).toBe('Asset collection failed (unknown reason)');
   });
 });
