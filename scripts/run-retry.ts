@@ -125,8 +125,16 @@ async function retryProduct(
 
   try {
     if (failedStatus === 'assets_failed') {
-      const manifest = await collectAssets(product);
-      success = manifest !== null;
+      // The stage reports its own reason (TD7). This branch used to leave
+      // `failureError` at 'Retry failed', which matches none of the §6 structural
+      // signatures — so a listing that genuinely cannot supply enough images
+      // burned its whole attempt budget before dead-lettering as
+      // max_attempts_exceeded instead of being recognised structural on retry 1.
+      const outcome = await collectAssets(product);
+      success = outcome.ok;
+      if (!outcome.ok) {
+        failureError = outcome.error;
+      }
     } else {
       const manifest = loadManifest(product.tiktokShopId);
       // The script stage never reads a script off disk; only the video stage does.

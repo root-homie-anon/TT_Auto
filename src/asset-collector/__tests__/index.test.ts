@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { isStructuralFailure } from '../../shared/retry-policy.js';
-import type { FailRecord, PipelineError, QueuedProduct } from '../../shared/types.js';
+import type { AssetManifest, FailRecord, PipelineError, QueuedProduct } from '../../shared/types.js';
 import type { SCProductDetailResponse } from '../../shared/scrape-creators-client.js';
 
 // ---------------------------------------------------------------------------
@@ -64,6 +64,23 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 import { collectAssets, collectAllAssets } from '../index.js';
+import type { AssetCollectionOutcome } from '../index.js';
+
+/**
+ * Narrows a successful outcome. Throws with the reported reason rather than
+ * returning undefined, so a manifest assertion that fails because collection
+ * failed says WHY instead of reading as a missing field.
+ */
+const manifestOf = (outcome: AssetCollectionOutcome): AssetManifest => {
+  if (!outcome.ok) throw new Error(`expected a successful collection, got: ${outcome.error}`);
+  return outcome.manifest;
+};
+
+/** Narrows a failed outcome, so a reason assertion cannot pass against `undefined`. */
+const errorOf = (outcome: AssetCollectionOutcome): string => {
+  if (outcome.ok) throw new Error('expected collection to fail, but it produced a manifest');
+  return outcome.error;
+};
 
 // ---------------------------------------------------------------------------
 // Factories
@@ -210,7 +227,7 @@ describe('collectAssets — detail fetch', () => {
   it('returns null and logs a productId-tagged error when the detail fetch throws', async () => {
     mockGetProductDetails.mockRejectedValue(new Error('detail 500'));
     const result = await collectAssets(makeProduct());
-    expect(result).toBeNull();
+    expect(result.ok).toBe(false);
     expect(mockAppendError).toHaveBeenCalledWith(
       expect.objectContaining({ agent: 'asset-collector', productId: 'shop-1' }),
     );
@@ -219,7 +236,7 @@ describe('collectAssets — detail fetch', () => {
   it('returns null when the API responds success: false', async () => {
     mockGetProductDetails.mockResolvedValue(makeDetails({ success: false }));
     const result = await collectAssets(makeProduct());
-    expect(result).toBeNull();
+    expect(result.ok).toBe(false);
   });
 });
 
@@ -235,7 +252,7 @@ describe('collectAssets — image gate', () => {
       } as Partial<SCProductDetailResponse>),
     );
     const result = await collectAssets(makeProduct());
-    expect(result).toBeNull();
+    expect(result.ok).toBe(false);
     expect(mockAppendError).toHaveBeenCalledWith(
       expect.objectContaining({ message: expect.stringContaining('Insufficient images') }),
     );
@@ -244,7 +261,7 @@ describe('collectAssets — image gate', () => {
   it('returns null when downloads leave fewer than 3 saved images', async () => {
     failAllDownloads();
     const result = await collectAssets(makeProduct());
-    expect(result).toBeNull();
+    expect(result.ok).toBe(false);
   });
 
   it('records the download shortfall rather than leaving the reason to be guessed', async () => {
@@ -263,7 +280,7 @@ describe('collectAssets — image gate', () => {
 describe('collectAssets — manifest', () => {
   it('returns a manifest keyed to the product tiktokShopId', async () => {
     const result = await collectAssets(makeProduct());
-    expect(result?.productId).toBe('shop-1');
+    expect(manifestOf(result).productId).toBe('shop-1');
   });
 
   it('writes the manifest to a meta.json path', async () => {
@@ -274,12 +291,12 @@ describe('collectAssets — manifest', () => {
 
   it('saves all downloaded images into the manifest', async () => {
     const result = await collectAssets(makeProduct());
-    expect(result?.images).toHaveLength(5);
+    expect(manifestOf(result).images).toHaveLength(5);
   });
 
   it('sets hasVideo true and a video path when a product video downloads', async () => {
     const result = await collectAssets(makeProduct());
-    expect(result?.hasVideo).toBe(true);
+    expect(manifestOf(result).hasVideo).toBe(true);
   });
 
   it('sets hasVideo false when the product has no desc_video', async () => {
@@ -289,12 +306,12 @@ describe('collectAssets — manifest', () => {
       } as Partial<SCProductDetailResponse>),
     );
     const result = await collectAssets(makeProduct());
-    expect(result?.hasVideo).toBe(false);
+    expect(manifestOf(result).hasVideo).toBe(false);
   });
 
   it('derives price from the first SKU when present', async () => {
     const result = await collectAssets(makeProduct());
-    expect(result?.price).toBe('$19.99');
+    expect(manifestOf(result).price).toBe('$19.99');
   });
 
   it('falls back to the product price when no SKU price exists', async () => {
@@ -302,22 +319,93 @@ describe('collectAssets — manifest', () => {
       makeDetails({ skus: undefined } as Partial<SCProductDetailResponse>),
     );
     const result = await collectAssets(makeProduct({ price: '$9.99' }));
-    expect(result?.price).toBe('$9.99');
+    expect(manifestOf(result).price).toBe('$9.99');
   });
 
   it('keeps only reviews rated 4+ in topReviews (real extractReviews)', async () => {
     const result = await collectAssets(makeProduct());
-    expect(result?.topReviews).toHaveLength(1);
+    expect(manifestOf(result).topReviews).toHaveLength(1);
   });
 
   it('extracts title-derived benefit keywords (real extractBenefits)', async () => {
     const result = await collectAssets(makeProduct());
-    expect(result?.keyBenefits).toContain('sleep');
+    expect(manifestOf(result).keyBenefits).toContain('sleep');
   });
 
   it('caps assetQualityScore at 100', async () => {
     const result = await collectAssets(makeProduct());
-    expect(result?.assetQualityScore).toBeLessThanOrEqual(100);
+    expect(manifestOf(result).assetQualityScore).toBeLessThanOrEqual(100);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// collectAssets — the reason it reports to its CALLER (TD7)
+//
+// collectAllAssets can read a reason back off errors.json behind a high-water
+// mark, but `scripts/run-retry.ts` calls collectAssets directly, so no
+// FailRecord is ever written for its attempt and it used to substitute the
+// literal 'Retry failed'. That matches none of the §6 structural signatures in
+// shared/retry-policy.ts, so a listing that genuinely cannot supply 3 images was
+// retried to maxAttempts instead of being recognised structural on retry 1.
+//
+// These assert the reason the RETURN VALUE carries, which is the half
+// run-retry.ts depends on and the half nothing covered before.
+// ---------------------------------------------------------------------------
+
+describe('collectAssets — reported failure reason', () => {
+  it('reports the structural signature when the listing cannot supply enough images', async () => {
+    mockGetProductDetails.mockResolvedValue(
+      makeDetails({
+        product_base: { title: 'Sleep Support Melatonin', images: makeImages(2) },
+      } as Partial<SCProductDetailResponse>),
+    );
+
+    const result = await collectAssets(makeProduct());
+
+    // The whole point of TD7: this is what run-retry.ts now records, and the
+    // retry policy has to recognise it without any further derivation.
+    expect(isStructuralFailure('assets_failed', errorOf(result))).toBe(true);
+  });
+
+  it('reports a transient reason when the downloads fall short of the same threshold', async () => {
+    // Same shortfall count, opposite classification — the distinction the two
+    // exits exist to preserve, now visible to a direct caller.
+    failAllDownloads();
+
+    const result = await collectAssets(makeProduct());
+
+    expect(isStructuralFailure('assets_failed', errorOf(result))).toBe(false);
+  });
+
+  it('names the download shortfall, so a thin listing and a bad network read differently', async () => {
+    failAllDownloads();
+
+    const result = await collectAssets(makeProduct());
+
+    expect(errorOf(result)).toContain('Image downloads fell short');
+  });
+
+  it('carries the underlying cause when the detail fetch throws', async () => {
+    mockGetProductDetails.mockRejectedValue(new Error('detail 500'));
+
+    const result = await collectAssets(makeProduct());
+
+    expect(errorOf(result)).toBe('Detail fetch failed: detail 500');
+  });
+
+  it('reports the same string it appended to the error log, so the two cannot drift', async () => {
+    mockGetProductDetails.mockResolvedValue(
+      makeDetails({
+        product_base: { title: 'Sleep Support Melatonin', images: makeImages(2) },
+      } as Partial<SCProductDetailResponse>),
+    );
+
+    const result = await collectAssets(makeProduct());
+
+    const appended = mockAppendError.mock.calls
+      .map((call) => (call[0] as PipelineError).message)
+      .filter((message) => message.includes('Insufficient images'));
+    expect(appended).toEqual([errorOf(result)]);
   });
 });
 
@@ -425,14 +513,23 @@ describe('collectAllAssets — failure attribution', () => {
     expect(isStructuralFailure('assets_failed', lastFailRecord().error)).toBe(true);
   });
 
-  it('says the reason is unknown when this attempt recorded none', async () => {
+  it('records the real reason even when nothing reached the error log at all', async () => {
+    // Replaces a test that pinned an 'Asset collection failed (unknown reason)'
+    // fallback for a failure exit that forgot to appendError. That fallback is
+    // gone, and so is what it insured against: the reason now travels on the
+    // return value, which `AssetCollectionOutcome` makes non-optional, so a
+    // failure exit CANNOT omit it without failing to compile.
+    //
+    // Same setup as the deleted test — a stale log entry plus an appendError that
+    // records nothing — and the assertion is now the opposite: the reason is
+    // exact, not a fallback, because errors.json is no longer the source of it.
     seedPriorError('Insufficient images: 2/3');
-    // Models a future failure exit that forgets to appendError: the fallback must
-    // say so rather than quietly presenting the prior attempt's reason as this one's.
     mockAppendError.mockImplementation(() => undefined);
     failAllDownloads();
     mockReadProductQueue.mockReturnValue([makeProduct()]);
+
     await collectAllAssets();
-    expect(lastFailRecord().error).toBe('Asset collection failed (unknown reason)');
+
+    expect(lastFailRecord().error).toContain('Image downloads fell short');
   });
 });

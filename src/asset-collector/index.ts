@@ -2,7 +2,7 @@ import { writeFileSync, mkdirSync, existsSync } from 'fs';
 import { resolve } from 'path';
 import { ScrapeCreatorsClient, getDetailImageUrl } from '../shared/scrape-creators-client.js';
 import { getProjectRoot } from '../shared/config.js';
-import { readProductQueue, writeProductQueue, appendError, readErrors } from '../shared/state.js';
+import { readProductQueue, writeProductQueue, appendError } from '../shared/state.js';
 import type { QueuedProduct, AssetManifest, ReviewData, FailRecord } from '../shared/types.js';
 import type { SCProductDetailResponse } from '../shared/scrape-creators-client.js';
 
@@ -152,7 +152,29 @@ function extractSpecs(details: SCProductDetailResponse): string[] {
   return result;
 }
 
-export async function collectAssets(product: QueuedProduct): Promise<AssetManifest | null> {
+/**
+ * What a single asset-collection attempt produced.
+ *
+ * `error` exists because two callers need this attempt's failure reason and
+ * neither can derive it safely on its own (TD7):
+ *   - {@link collectAllAssets} used to read it back off `errors.json` behind a
+ *     high-water mark, which worked but coupled the `FailRecord` to the shape
+ *     of a shared append-only log.
+ *   - `scripts/run-retry.ts` calls this function directly, so no `FailRecord`
+ *     was ever written for its attempt and it substituted the literal
+ *     `'Retry failed'`. That string matches none of the §6 structural
+ *     signatures in `shared/retry-policy.ts`, so a listing that genuinely
+ *     cannot supply {@link MIN_IMAGES} images was retried to `maxAttempts`
+ *     instead of being recognised as structural on the first retry.
+ *
+ * The message is composed once per failure exit and used for both the
+ * `appendError` record and this field, so the two cannot drift.
+ */
+export type AssetCollectionOutcome =
+  | { ok: true; manifest: AssetManifest }
+  | { ok: false; error: string };
+
+export async function collectAssets(product: QueuedProduct): Promise<AssetCollectionOutcome> {
   const client = new ScrapeCreatorsClient();
 
   console.log(`[asset-collector] Collecting assets for: ${product.productName.slice(0, 60)}`);
@@ -164,31 +186,35 @@ export async function collectAssets(product: QueuedProduct): Promise<AssetManife
       throw new Error('API returned success: false');
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`[asset-collector] Failed to fetch product details: ${message}`);
+    const cause = error instanceof Error ? error.message : String(error);
+    const message = `Detail fetch failed: ${cause}`;
+    console.error(`[asset-collector] Failed to fetch product details: ${cause}`);
     appendError({
       timestamp: new Date().toISOString(),
       agent: 'asset-collector',
-      message: `Detail fetch failed: ${message}`,
+      message,
       productId: product.tiktokShopId,
     });
-    return null;
+    return { ok: false, error: message };
   }
 
   const productBase = details.product_base;
   const images = productBase?.images ?? [];
 
   if (images.length < MIN_IMAGES) {
-    console.log(
-      `[asset-collector] Insufficient images (${images.length}/${MIN_IMAGES}) — skipping`,
-    );
+    // The one §6 STRUCTURAL signature this stage can produce — the listing itself
+    // cannot supply enough images, so no number of retries changes the outcome.
+    // `retry-policy.ts` matches on the literal 'Insufficient images', which is why
+    // this message is returned to the caller rather than re-derived by it.
+    const message = `Insufficient images: ${images.length}/${MIN_IMAGES}`;
+    console.log(`[asset-collector] ${message} — skipping`);
     appendError({
       timestamp: new Date().toISOString(),
       agent: 'asset-collector',
-      message: `Insufficient images: ${images.length}/${MIN_IMAGES}`,
+      message,
       productId: product.tiktokShopId,
     });
-    return null;
+    return { ok: false, error: message };
   }
 
   // Download images
@@ -215,18 +241,17 @@ export async function collectAssets(product: QueuedProduct): Promise<AssetManife
   if (savedImages.length < MIN_IMAGES) {
     const message = `Image downloads fell short: ${savedImages.length}/${MIN_IMAGES} of ${images.length} available`;
     console.log(`[asset-collector] ${message} — skipping`);
-    // Every failure exit must record its own reason: collectAllAssets derives the
-    // FailRecord from the errors this attempt appended, and the retry policy reads
-    // that string. Note this is deliberately NOT worded "Insufficient images" —
-    // that is a §6 structural signature for a listing that cannot supply enough
-    // images, and a download that failed is transient and should be retried.
+    // Every failure exit reports its own reason, and this one is deliberately NOT
+    // worded "Insufficient images" — that is a §6 structural signature for a
+    // listing that cannot supply enough images, and a download that failed is
+    // transient and should be retried.
     appendError({
       timestamp: new Date().toISOString(),
       agent: 'asset-collector',
       message,
       productId: product.tiktokShopId,
     });
-    return null;
+    return { ok: false, error: message };
   }
 
   // Download product video if available
@@ -287,7 +312,7 @@ export async function collectAssets(product: QueuedProduct): Promise<AssetManife
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
   console.log(`[asset-collector] Assets saved for ${product.productName.slice(0, 50)} (quality: ${qualityScore})`);
 
-  return manifest;
+  return { ok: true, manifest };
 }
 
 export async function collectAllAssets(): Promise<void> {
@@ -302,31 +327,23 @@ export async function collectAllAssets(): Promise<void> {
   console.log(`[asset-collector] Processing ${pendingProducts.length} products`);
 
   for (const product of pendingProducts) {
-    // High-water mark on the error log, so the reason attributed below can only be
-    // one THIS attempt appended. errors.json is retained for 7 days, so an
-    // unbounded search would silently copy an earlier attempt's message onto this
-    // failure — and the retry policy decides structural-vs-transient by matching
-    // signatures against that string, so a stale 'Insufficient images' would
-    // permanently exclude a product whose real failure was a transient download.
-    const errorsBefore = readErrors().length;
-    const manifest = await collectAssets(product);
+    const outcome = await collectAssets(product);
 
     const currentQueue = readProductQueue();
     const idx = currentQueue.findIndex((p) => p.id === product.id);
     if (idx !== -1) {
       const updated = currentQueue[idx]!;
-      if (manifest) {
+      if (outcome.ok) {
         updated.status = 'assets_ready';
       } else {
         updated.status = 'assets_failed';
-        // The most recent error THIS attempt wrote for this product.
-        const latestError = readErrors()
-          .slice(errorsBefore)
-          .reverse()
-          .find((e) => e.productId === product.tiktokShopId && e.agent === 'asset-collector');
+        // The reason comes from the attempt itself. It used to be read back out of
+        // `errors.json` behind a high-water mark — correct, but it coupled the
+        // FailRecord to a shared append-only log, and `run-retry.ts` could not use
+        // the same trick because it calls `collectAssets` directly (TD7).
         const failRecord: FailRecord = {
           status: 'assets_failed',
-          error: latestError?.message ?? 'Asset collection failed (unknown reason)',
+          error: outcome.error,
           timestamp: new Date().toISOString(),
           attempt: (updated.failHistory?.filter((r) => r.status === 'assets_failed').length ?? 0) + 1,
         };
