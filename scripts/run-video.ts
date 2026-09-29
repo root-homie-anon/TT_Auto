@@ -65,30 +65,29 @@ async function main(): Promise<void> {
     console.log(`Using existing script for ${product.productName.slice(0, 50)}`);
   } else {
     console.log('--- Generating script ---');
-    script = await writeScript(product, manifest);
-    if (script) {
-      const q = readProductQueue();
-      const idx = q.findIndex((p) => p.id === product.id);
-      if (idx !== -1) {
-        q[idx]!.status = 'script_ready';
-        writeProductQueue(q);
-      }
+    const outcome = await writeScript(product, manifest);
+    if (!outcome.ok) {
+      console.error(outcome.error);
+      process.exit(1);
     }
-  }
-
-  if (!script) {
-    console.error('Script generation failed');
-    process.exit(1);
+    script = outcome.script;
+    const q = readProductQueue();
+    const idx = q.findIndex((p) => p.id === product.id);
+    if (idx !== -1) {
+      q[idx]!.status = 'script_ready';
+      writeProductQueue(q);
+    }
   }
 
   // Step 2: Produce video
   console.log('--- Producing video ---');
-  const result = await produceVideo(product, script, manifest);
+  const videoOutcome = await produceVideo(product, script, manifest);
 
-  if (!result) {
-    console.error('Video production failed');
+  if (!videoOutcome.ok) {
+    console.error(videoOutcome.error);
     process.exit(1);
   }
+  const result = videoOutcome.result;
 
   // Step 3: Update status and package
   const q = readProductQueue();

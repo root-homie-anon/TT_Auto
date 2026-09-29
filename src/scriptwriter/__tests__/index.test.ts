@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { QueuedProduct, AssetManifest } from '../../shared/types.js';
+import type { QueuedProduct, AssetManifest, ProductScript } from '../../shared/types.js';
 
 // ---------------------------------------------------------------------------
 // Boundary mocks — the LLM SDK, fs, config, and state persistence.
@@ -58,6 +58,26 @@ vi.mock('../../shared/state.js', () => ({
 }));
 
 import { writeScript, writeAllScripts } from '../index.js';
+import type { ScriptWriteOutcome } from '../index.js';
+// Real, not mocked: the point of the assertion is that the reason this stage
+// reports is one the shipped retry policy actually recognises.
+import { isStructuralFailure } from '../../shared/retry-policy.js';
+
+/**
+ * Narrows a successful outcome. Throws with the reported reason rather than
+ * returning undefined, so a script assertion that fails because generation
+ * failed says WHY instead of reading as a missing field.
+ */
+const scriptOf = (outcome: ScriptWriteOutcome): ProductScript => {
+  if (!outcome.ok) throw new Error(`expected a generated script, got: ${outcome.error}`);
+  return outcome.script;
+};
+
+/** Narrows a failed outcome, so a reason assertion cannot pass against `undefined`. */
+const errorOf = (outcome: ScriptWriteOutcome): string => {
+  if (outcome.ok) throw new Error('expected generation to fail, but it produced a script');
+  return outcome.error;
+};
 
 // ---------------------------------------------------------------------------
 // Factories
@@ -160,14 +180,14 @@ beforeEach(() => {
 describe('writeScript', () => {
   it('returns a parsed script keyed to the product tiktokShopId on the happy path', async () => {
     mockCreate.mockResolvedValue(textResponse(VALID_SCRIPT_TEXT));
-    const script = await writeScript(makeProduct(), makeManifest());
-    expect(script?.productId).toBe('shop-mag-1');
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(scriptOf(outcome).productId).toBe('shop-mag-1');
   });
 
   it('selects the format from the product category', async () => {
     mockCreate.mockResolvedValue(textResponse(VALID_SCRIPT_TEXT));
-    const script = await writeScript(makeProduct({ category: 'supplements' }), makeManifest());
-    expect(script?.format).toBe('voiceover');
+    const outcome = await writeScript(makeProduct({ category: 'supplements' }), makeManifest());
+    expect(scriptOf(outcome).format).toBe('voiceover');
   });
 
   it('writes the script to output/assets/<id>/script.json', async () => {
@@ -181,34 +201,76 @@ describe('writeScript', () => {
     mockCreate
       .mockRejectedValueOnce(new Error('529 overloaded'))
       .mockResolvedValueOnce(textResponse(VALID_SCRIPT_TEXT));
-    const script = await writeScript(makeProduct(), makeManifest());
-    expect(script).not.toBeNull();
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(outcome.ok).toBe(true);
     expect(mockCreate).toHaveBeenCalledTimes(2);
   });
 
-  it('returns null and logs a scriptwriter error after exhausting retries on API failure', async () => {
+  it('reports the API failure cause after exhausting retries', async () => {
     mockCreate.mockRejectedValue(new Error('529 overloaded'));
-    const script = await writeScript(makeProduct(), makeManifest());
-    expect(script).toBeNull();
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(errorOf(outcome)).toBe('Script generation failed: 529 overloaded');
+  });
+
+  it('logs a scriptwriter error against the product after exhausting retries', async () => {
+    mockCreate.mockRejectedValue(new Error('529 overloaded'));
+    await writeScript(makeProduct(), makeManifest());
     expect(mockAppendError).toHaveBeenCalledWith(
       expect.objectContaining({ agent: 'scriptwriter', productId: 'shop-mag-1' }),
     );
   });
 
-  it('returns null when the API response carries no text block', async () => {
+  it('saves nothing when the API response carries no text block', async () => {
     mockCreate.mockResolvedValue({ content: [{ type: 'tool_use', id: 'x', name: 'y', input: {} }] });
-    const script = await writeScript(makeProduct(), makeManifest());
-    expect(script).toBeNull();
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(outcome.ok).toBe(false);
     expect(mockWriteFileSync).not.toHaveBeenCalled();
   });
 
-  it('returns null when the model text is not valid script JSON', async () => {
+  it('fails when the model text is not valid script JSON', async () => {
     mockCreate.mockResolvedValue(textResponse('this is not json'));
-    const script = await writeScript(makeProduct(), makeManifest());
-    expect(script).toBeNull();
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(outcome.ok).toBe(false);
     expect(mockAppendError).toHaveBeenCalledWith(
       expect.objectContaining({ agent: 'scriptwriter' }),
     );
+  });
+
+  // -------------------------------------------------------------------------
+  // The asset gate, which used to live in `writeAllScripts` only (TD8).
+  // `scripts/run-retry.ts` calls `writeScript` directly, so while the gate sat
+  // in the batch wrapper it was skipped on every retry.
+  // -------------------------------------------------------------------------
+
+  it('rejects a manifest whose images are not on disk before calling the model', async () => {
+    mockExistsSync.mockReturnValue(false);
+    await writeScript(makeProduct(), makeManifest());
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it('names the asset shortfall as the reason when too few images exist on disk', async () => {
+    mockExistsSync.mockImplementation((p: unknown) => !String(p).endsWith('.jpg'));
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(errorOf(outcome)).toBe('Asset validation failed: Only 0/3 images exist on disk (need 3)');
+  });
+
+  it('reports the reason with the script_failed structural prefix the retry policy matches on', async () => {
+    mockExistsSync.mockReturnValue(false);
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(isStructuralFailure('script_failed', errorOf(outcome))).toBe(true);
+  });
+
+  it('accepts a manifest with exactly the three images the gate requires', async () => {
+    mockCreate.mockResolvedValue(textResponse(VALID_SCRIPT_TEXT));
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(outcome.ok).toBe(true);
+  });
+
+  it('rejects a manifest one image short of the minimum', async () => {
+    const twoOnDisk = makeManifest().images.slice(0, 2);
+    mockExistsSync.mockImplementation((p: unknown) => twoOnDisk.includes(String(p)));
+    const outcome = await writeScript(makeProduct(), makeManifest());
+    expect(errorOf(outcome)).toBe('Asset validation failed: Only 2/3 images exist on disk (need 3)');
   });
 });
 
@@ -257,6 +319,24 @@ describe('writeAllScripts', () => {
     );
   });
 
+  it('records the gate reason verbatim on the fail record, not a restated one', async () => {
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    mockExistsSync.mockImplementation((p: unknown) => String(p).endsWith('meta.json'));
+    await writeAllScripts();
+    expect(lastWrittenProduct('row-1').failHistory?.at(-1)?.error).toBe(
+      'Asset validation failed: Only 0/3 images exist on disk (need 3)',
+    );
+  });
+
+  it('records the generation failure cause on the fail record', async () => {
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    mockCreate.mockRejectedValue(new Error('529 overloaded'));
+    await writeAllScripts();
+    expect(lastWrittenProduct('row-1').failHistory?.at(-1)?.error).toBe(
+      'Script generation failed: 529 overloaded',
+    );
+  });
+
   it('marks a product script_ready after a successful generation', async () => {
     mockReadProductQueue.mockReturnValue([makeProduct()]);
     mockCreate.mockResolvedValue(textResponse(VALID_SCRIPT_TEXT));
@@ -264,7 +344,7 @@ describe('writeAllScripts', () => {
     expect(lastWrittenProduct('row-1').status).toBe('script_ready');
   });
 
-  it('marks a product script_failed when generation returns null', async () => {
+  it('marks a product script_failed when generation fails', async () => {
     mockReadProductQueue.mockReturnValue([makeProduct()]);
     mockCreate.mockRejectedValue(new Error('529 overloaded'));
     await writeAllScripts();

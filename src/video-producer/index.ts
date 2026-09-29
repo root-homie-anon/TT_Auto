@@ -137,9 +137,9 @@ async function generateWith(
  * The second arm of an A/B sample (D3d), or `null` when this product did not
  * draw one — see `docs/architecture/video-provider.md` §7.
  *
- * Runs only after the primary has already succeeded. A failed product returns
- * `null` from `produceVideo` regardless, so generating a second video for it
- * would double the cost of a comparison that has one arm.
+ * Runs only after the primary has already succeeded. A failed product returns a
+ * failure outcome from `produceVideo` regardless, so generating a second video
+ * for it would double the cost of a comparison that has one arm.
  *
  * A failed alternate is logged and dropped, never propagated. The sample is an
  * experiment running alongside the pipeline; turning a shippable video into a
@@ -184,14 +184,43 @@ async function generateAlternate(
   };
 }
 
+/**
+ * What the video stage did, and why it failed when it did.
+ *
+ * Mirrors `ScriptWriteOutcome` and `AssetCollectionOutcome`: the reason travels
+ * on the return value, and `error` is non-optional so a failure exit that names
+ * no reason does not compile.
+ */
+export type VideoProductionOutcome =
+  | { ok: true; result: VideoResult }
+  | { ok: false; error: string };
+
 export async function produceVideo(
   product: QueuedProduct,
   script: ProductScript,
   manifest: AssetManifest,
   selection: GeneratorSelection = resolveGeneratorSelection(),
   sampleRate: number = resolveSampleRate(),
-): Promise<VideoResult | null> {
+): Promise<VideoProductionOutcome> {
   console.log(`[video-producer] Producing video for: ${product.productName.slice(0, 60)}`);
+
+  // The input gate runs here, not in `produceAllVideos` (TD8). While it lived in
+  // the batch wrapper, `scripts/run-retry.ts` — which calls this function
+  // directly — skipped it on every retry, so the 'Input validation failed'
+  // structural signature was unreachable from the retry path and such a product
+  // burned its attempt budget before dead-lettering as max_attempts_exceeded.
+  const inputError = validateInputs(manifest, script);
+  if (inputError) {
+    const errorMessage = `Input validation failed: ${inputError}`;
+    console.error(`[video-producer] Input validation failed for ${product.tiktokShopId}: ${inputError}`);
+    appendError({
+      timestamp: new Date().toISOString(),
+      agent: 'video-producer',
+      message: errorMessage,
+      productId: product.tiktokShopId,
+    });
+    return { ok: false, error: errorMessage };
+  }
 
   const outDir = todayDir();
   const outputPath = resolve(outDir, `${product.tiktokShopId}-final.mp4`);
@@ -206,13 +235,14 @@ export async function produceVideo(
     if (!ttsOk) {
       if (voiceoverRequired) {
         console.error(`[video-producer] TTS failed for voiceover-required format "${script.format}" — cannot produce video`);
+        const errorMessage = `TTS failed for voiceover-required format: ${script.format}`;
         appendError({
           timestamp: new Date().toISOString(),
           agent: 'video-producer',
-          message: `TTS failed for voiceover-required format: ${script.format}`,
+          message: errorMessage,
           productId: product.tiktokShopId,
         });
-        return null;
+        return { ok: false, error: errorMessage };
       }
       console.log('[video-producer] TTS failed — proceeding without voiceover (format allows it)');
       voiceoverPath = null;
@@ -236,14 +266,15 @@ export async function produceVideo(
   const generated = await generateWith(selection, request);
 
   if (!generated.ok) {
+    const errorMessage = 'Video assembly failed';
     console.error(`[video-producer] Assembly failed for ${product.tiktokShopId}`);
     appendError({
       timestamp: new Date().toISOString(),
       agent: 'video-producer',
-      message: 'Video assembly failed',
+      message: errorMessage,
       productId: product.tiktokShopId,
     });
-    return null;
+    return { ok: false, error: errorMessage };
   }
 
   const result: VideoResult = {
@@ -264,7 +295,7 @@ export async function produceVideo(
   if (alternate) result.alternate = alternate;
 
   console.log(`[video-producer] Video ready: ${outputPath}`);
-  return result;
+  return { ok: true, result };
 }
 
 export async function produceAllVideos(): Promise<number> {
@@ -339,47 +370,22 @@ export async function produceAllVideos(): Promise<number> {
       continue;
     }
 
-    const inputError = validateInputs(manifest, script);
-    if (inputError) {
-      const errorMessage = `Input validation failed: ${inputError}`;
-      console.error(`[video-producer] Input validation failed for ${product.tiktokShopId}: ${inputError}`);
-      appendError({
-        timestamp: new Date().toISOString(),
-        agent: 'video-producer',
-        message: errorMessage,
-        productId: product.tiktokShopId,
-      });
-
-      const currentQueue = readProductQueue();
-      const idx = currentQueue.findIndex((p) => p.id === product.id);
-      if (idx !== -1) {
-        const updated = currentQueue[idx]!;
-        updated.status = 'video_failed';
-        const failRecord: FailRecord = {
-          status: 'video_failed',
-          error: errorMessage,
-          timestamp: new Date().toISOString(),
-          attempt: (updated.failHistory?.filter((r) => r.status === 'video_failed').length ?? 0) + 1,
-        };
-        updated.failHistory = [...(updated.failHistory ?? []), failRecord];
-        writeProductQueue(currentQueue);
-      }
-      continue;
-    }
-
-    const result = await produceVideo(product, script, manifest, selection);
+    // Input validation now happens inside `produceVideo`, so the retry path gets
+    // the same gate (TD8). The reason comes back on the outcome rather than
+    // being restated here.
+    const outcome = await produceVideo(product, script, manifest, selection);
 
     const currentQueue = readProductQueue();
     const idx = currentQueue.findIndex((p) => p.id === product.id);
     if (idx !== -1) {
       const updated = currentQueue[idx]!;
-      if (result) {
+      if (outcome.ok) {
         updated.status = 'video_ready';
       } else {
         updated.status = 'video_failed';
         const failRecord: FailRecord = {
           status: 'video_failed',
-          error: 'Video production failed (see errors.json for details)',
+          error: outcome.error,
           timestamp: new Date().toISOString(),
           attempt: (updated.failHistory?.filter((r) => r.status === 'video_failed').length ?? 0) + 1,
         };
@@ -388,7 +394,7 @@ export async function produceAllVideos(): Promise<number> {
       writeProductQueue(currentQueue);
     }
 
-    if (result) produced++;
+    if (outcome.ok) produced++;
   }
 
   console.log(`[video-producer] Produced ${produced} videos`);

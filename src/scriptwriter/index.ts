@@ -33,11 +33,42 @@ function saveScript(productId: string, script: ProductScript): void {
   writeFileSync(resolve(dir, 'script.json'), JSON.stringify(script, null, 2), 'utf-8');
 }
 
+/**
+ * What the script stage did, and why it failed when it did.
+ *
+ * The reason travels on the return value rather than being reconstructed by the
+ * caller (TD7's shape, applied to this stage): `error` is non-optional, so a
+ * failure exit that forgets to name a reason does not compile.
+ */
+export type ScriptWriteOutcome =
+  | { ok: true; script: ProductScript }
+  | { ok: false; error: string };
+
 export async function writeScript(
   product: QueuedProduct,
   manifest: AssetManifest,
   signals?: AnalystSignals | null,
-): Promise<ProductScript | null> {
+): Promise<ScriptWriteOutcome> {
+  // The asset gate runs here, not in `writeAllScripts` (TD8). While it lived in
+  // the batch wrapper, `scripts/run-retry.ts` — which calls this function
+  // directly — skipped it on every retry, so the 'Asset validation failed'
+  // structural signature was unreachable from the retry path and such a product
+  // burned its whole attempt budget before dead-lettering as
+  // max_attempts_exceeded. It also means a product is validated identically on
+  // its first pass and on every retry.
+  const assetError = validateManifestAssets(manifest);
+  if (assetError) {
+    const errorMessage = `Asset validation failed: ${assetError}`;
+    console.error(`[scriptwriter] Asset validation failed for ${product.tiktokShopId}: ${assetError}`);
+    appendError({
+      timestamp: new Date().toISOString(),
+      agent: 'scriptwriter',
+      message: errorMessage,
+      productId: product.tiktokShopId,
+    });
+    return { ok: false, error: errorMessage };
+  }
+
   const client = new Anthropic();
   const { format, durationTarget } = selectFormat(product.category);
   const prompt = buildScriptPrompt(manifest, format, product.category, durationTarget, signals);
@@ -67,7 +98,7 @@ export async function writeScript(
 
       saveScript(product.tiktokShopId, script);
       console.log(`[scriptwriter] Script saved for ${product.productName.slice(0, 50)}`);
-      return script;
+      return { ok: true, script };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (attempt < MAX_RETRIES) {
@@ -75,17 +106,21 @@ export async function writeScript(
         continue;
       }
       console.error(`[scriptwriter] Failed after ${MAX_RETRIES + 1} attempts: ${message}`);
+      const errorMessage = `Script generation failed: ${message}`;
       appendError({
         timestamp: new Date().toISOString(),
         agent: 'scriptwriter',
-        message: `Script generation failed: ${message}`,
+        message: errorMessage,
         productId: product.tiktokShopId,
       });
-      return null;
+      return { ok: false, error: errorMessage };
     }
   }
 
-  return null;
+  // Unreachable: every iteration either returns or continues, and the last one
+  // cannot continue. Named rather than left as a bare null so an outcome still
+  // carries a reason if the loop bounds ever change.
+  return { ok: false, error: 'Script generation failed: retry loop produced no result' };
 }
 
 export async function writeAllScripts(): Promise<void> {
@@ -132,47 +167,22 @@ export async function writeAllScripts(): Promise<void> {
       continue;
     }
 
-    const assetError = validateManifestAssets(manifest);
-    if (assetError) {
-      const errorMessage = `Asset validation failed: ${assetError}`;
-      console.error(`[scriptwriter] Asset validation failed for ${product.tiktokShopId}: ${assetError}`);
-      appendError({
-        timestamp: new Date().toISOString(),
-        agent: 'scriptwriter',
-        message: errorMessage,
-        productId: product.tiktokShopId,
-      });
-
-      const currentQueue = readProductQueue();
-      const idx = currentQueue.findIndex((p) => p.id === product.id);
-      if (idx !== -1) {
-        const updated = currentQueue[idx]!;
-        updated.status = 'script_failed';
-        const failRecord: FailRecord = {
-          status: 'script_failed',
-          error: errorMessage,
-          timestamp: new Date().toISOString(),
-          attempt: (updated.failHistory?.filter((r) => r.status === 'script_failed').length ?? 0) + 1,
-        };
-        updated.failHistory = [...(updated.failHistory ?? []), failRecord];
-        writeProductQueue(currentQueue);
-      }
-      continue;
-    }
-
-    const script = await writeScript(product, manifest, signals);
+    // Asset validation now happens inside `writeScript`, so the retry path gets
+    // the same gate (TD8). The reason comes back on the outcome rather than
+    // being restated here, which is what kept the two in step.
+    const outcome = await writeScript(product, manifest, signals);
 
     const currentQueue = readProductQueue();
     const idx = currentQueue.findIndex((p) => p.id === product.id);
     if (idx !== -1) {
       const updated = currentQueue[idx]!;
-      if (script) {
+      if (outcome.ok) {
         updated.status = 'script_ready';
       } else {
         updated.status = 'script_failed';
         const failRecord: FailRecord = {
           status: 'script_failed',
-          error: 'Script generation failed (see errors.json for details)',
+          error: outcome.error,
           timestamp: new Date().toISOString(),
           attempt: (updated.failHistory?.filter((r) => r.status === 'script_failed').length ?? 0) + 1,
         };

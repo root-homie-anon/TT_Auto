@@ -152,11 +152,22 @@ async function retryProduct(
         failureError = inputs.failureError;
         success = false;
       } else if (failedStatus === 'script_failed' && manifest) {
-        const written = await writeScript(product, manifest);
-        success = written !== null;
+        // The stage validates its own inputs and names its own reason (TD8).
+        // Before that, `validateManifestAssets` lived in `writeAllScripts` only,
+        // so a retry skipped it and recorded the 'Retry failed' fallback instead
+        // of the 'Asset validation failed' structural signature.
+        const outcome = await writeScript(product, manifest);
+        success = outcome.ok;
+        if (!outcome.ok) {
+          failureError = outcome.error;
+        }
       } else if (manifest && script) {
-        const result = await produceVideo(product, script, manifest);
-        success = result !== null;
+        // Same for the video stage's `validateInputs` gate (TD8).
+        const outcome = await produceVideo(product, script, manifest);
+        success = outcome.ok;
+        if (!outcome.ok) {
+          failureError = outcome.error;
+        }
       }
     }
   } catch (error) {

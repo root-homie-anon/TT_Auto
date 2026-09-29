@@ -4,6 +4,7 @@ import type {
   AssetManifest,
   ProductScript,
   VideoFormat,
+  VideoResult,
 } from '../../shared/types.js';
 
 // ---------------------------------------------------------------------------
@@ -92,12 +93,32 @@ import {
 } from '../index.js';
 import { createSlideshowGenerator } from '../slideshow-generator.js';
 import { isGenerationMethod } from '../../shared/types.js';
+import type { VideoProductionOutcome } from '../index.js';
 import type {
   GeneratorSelection,
   VideoFailure,
   VideoGenerator,
   VideoRequest,
 } from '../provider.js';
+// Real, not mocked: the point of the structural assertion is that the reason
+// this stage reports is one the shipped retry policy actually recognises.
+import { isStructuralFailure } from '../../shared/retry-policy.js';
+
+/**
+ * Narrows a successful outcome. Throws with the reported reason rather than
+ * returning undefined, so a result assertion that fails because production
+ * failed says WHY instead of reading as a missing field.
+ */
+const videoOf = (outcome: VideoProductionOutcome): VideoResult => {
+  if (!outcome.ok) throw new Error(`expected a produced video, got: ${outcome.error}`);
+  return outcome.result;
+};
+
+/** Narrows a failed outcome, so a reason assertion cannot pass against `undefined`. */
+const errorOf = (outcome: VideoProductionOutcome): string => {
+  if (outcome.ok) throw new Error('expected production to fail, but it produced a video');
+  return outcome.error;
+};
 
 // ---------------------------------------------------------------------------
 // Factories
@@ -197,18 +218,18 @@ afterEach(() => {
 
 describe('produceVideo — happy path', () => {
   it('returns a VideoResult keyed to the product tiktokShopId', async () => {
-    const result = await produceVideo(makeProduct(), makeScript(), makeManifest());
-    expect(result?.productId).toBe('shop-1');
+    const outcome = await produceVideo(makeProduct(), makeScript(), makeManifest());
+    expect(videoOf(outcome).productId).toBe('shop-1');
   });
 
   it('tags the result with the ffmpeg-slideshow generation method', async () => {
-    const result = await produceVideo(makeProduct(), makeScript(), makeManifest());
-    expect(result?.generationMethod).toBe('ffmpeg-slideshow');
+    const outcome = await produceVideo(makeProduct(), makeScript(), makeManifest());
+    expect(videoOf(outcome).generationMethod).toBe('ffmpeg-slideshow');
   });
 
   it('carries the script format onto the result', async () => {
-    const result = await produceVideo(makeProduct(), makeScript({ format: 'demo' }), makeManifest());
-    expect(result?.format).toBe('demo');
+    const outcome = await produceVideo(makeProduct(), makeScript({ format: 'demo' }), makeManifest());
+    expect(videoOf(outcome).format).toBe('demo');
   });
 
   it('generates a voiceover before assembling when the script has VO text', async () => {
@@ -220,15 +241,15 @@ describe('produceVideo — happy path', () => {
 
 describe('produceVideo — voiceover branches', () => {
   it('skips TTS entirely when the script voiceover is empty', async () => {
-    const result = await produceVideo(makeProduct(), makeScript({ voiceover: '' }), makeManifest());
+    const outcome = await produceVideo(makeProduct(), makeScript({ voiceover: '' }), makeManifest());
     expect(mockGenerateVoiceover).not.toHaveBeenCalled();
-    expect(result).not.toBeNull();
+    expect(outcome.ok).toBe(true);
   });
 
-  it('returns null and logs when TTS fails for a voiceover-required format', async () => {
+  it('fails and logs when TTS fails for a voiceover-required format', async () => {
     mockGenerateVoiceover.mockResolvedValue(false);
-    const result = await produceVideo(makeProduct(), makeScript({ format: 'voiceover' }), makeManifest());
-    expect(result).toBeNull();
+    const outcome = await produceVideo(makeProduct(), makeScript({ format: 'voiceover' }), makeManifest());
+    expect(outcome.ok).toBe(false);
     expect(mockAssembleVideo).not.toHaveBeenCalled();
     expect(mockAppendError).toHaveBeenCalledWith(
       expect.objectContaining({ agent: 'video-producer', productId: 'shop-1' }),
@@ -237,18 +258,88 @@ describe('produceVideo — voiceover branches', () => {
 
   it('proceeds without voiceover when TTS fails for a format that allows it', async () => {
     mockGenerateVoiceover.mockResolvedValue(false);
-    const result = await produceVideo(makeProduct(), makeScript({ format: 'demo' }), makeManifest());
-    expect(result).not.toBeNull();
+    const outcome = await produceVideo(makeProduct(), makeScript({ format: 'demo' }), makeManifest());
+    expect(outcome.ok).toBe(true);
     const assembleArg = mockAssembleVideo.mock.calls[0]![0] as { voiceoverPath: string | null };
     expect(assembleArg.voiceoverPath).toBeNull();
   });
 });
 
+// The input gate used to live in `produceAllVideos` only (TD8).
+// `scripts/run-retry.ts` calls `produceVideo` directly, so while the gate sat in
+// the batch wrapper it was skipped on every retry.
+describe('produceVideo — input validation gate', () => {
+  const onlyImagesMissing = (p: unknown) => !String(p).startsWith('/tmp/img');
+
+  it('does not assemble when fewer than two manifest images exist on disk', async () => {
+    mockExistsSync.mockImplementation(onlyImagesMissing);
+    await produceVideo(makeProduct(), makeScript(), makeManifest());
+    expect(mockAssembleVideo).not.toHaveBeenCalled();
+  });
+
+  it('does not spend a TTS call on a product that fails the gate', async () => {
+    mockExistsSync.mockImplementation(onlyImagesMissing);
+    await produceVideo(makeProduct(), makeScript(), makeManifest());
+    expect(mockGenerateVoiceover).not.toHaveBeenCalled();
+  });
+
+  it('names the image shortfall as the reason', async () => {
+    mockExistsSync.mockImplementation(onlyImagesMissing);
+    const outcome = await produceVideo(makeProduct(), makeScript(), makeManifest());
+    expect(errorOf(outcome)).toBe('Input validation failed: Only 0 images exist on disk (need 2)');
+  });
+
+  it('reports the reason with the video_failed structural prefix the retry policy matches on', async () => {
+    mockExistsSync.mockImplementation(onlyImagesMissing);
+    const outcome = await produceVideo(makeProduct(), makeScript(), makeManifest());
+    expect(isStructuralFailure('video_failed', errorOf(outcome))).toBe(true);
+  });
+
+  it('logs the validation failure against the product', async () => {
+    mockExistsSync.mockImplementation(onlyImagesMissing);
+    await produceVideo(makeProduct(), makeScript(), makeManifest());
+    expect(mockAppendError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent: 'video-producer',
+        productId: 'shop-1',
+        message: 'Input validation failed: Only 0 images exist on disk (need 2)',
+      }),
+    );
+  });
+
+  it('rejects a script with no hook text', async () => {
+    const outcome = await produceVideo(
+      makeProduct(),
+      makeScript({ hook: { text: '', displaySeconds: 3 } }),
+      makeManifest(),
+    );
+    expect(errorOf(outcome)).toBe('Input validation failed: Script has no hook text');
+  });
+
+  it('accepts a manifest with exactly the two images the gate requires', async () => {
+    const outcome = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest({ images: ['/tmp/img/a.jpg', '/tmp/img/b.jpg'] }),
+    );
+    expect(outcome.ok).toBe(true);
+  });
+
+  it('rejects a manifest one image short of the minimum', async () => {
+    const outcome = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest({ images: ['/tmp/img/a.jpg'] }),
+    );
+    expect(errorOf(outcome)).toBe('Input validation failed: Only 1 images exist on disk (need 2)');
+  });
+});
+
 describe('produceVideo — assembly failure', () => {
-  it('returns null and logs a video-assembly error when assembly fails', async () => {
+  it('fails and logs a video-assembly error when assembly fails', async () => {
     mockAssembleVideo.mockResolvedValue({ ok: false, reason: 'ffmpeg-failed' });
-    const result = await produceVideo(makeProduct(), makeScript(), makeManifest());
-    expect(result).toBeNull();
+    const outcome = await produceVideo(makeProduct(), makeScript(), makeManifest());
+    expect(outcome.ok).toBe(false);
     expect(mockAppendError).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'Video assembly failed', productId: 'shop-1' }),
     );
@@ -349,6 +440,22 @@ describe('produceAllVideos — production outcomes', () => {
     expect(failed.status).toBe('video_failed');
     expect(failed.failHistory?.at(-1)?.attempt).toBe(2);
   });
+
+  it('records the stage reason verbatim on the fail record, not a restated one', async () => {
+    mockAssembleVideo.mockResolvedValue({ ok: false, reason: 'ffmpeg-failed' });
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await produceAllVideos();
+    expect(lastWrittenQueue()[0]?.failHistory?.at(-1)?.error).toBe('Video assembly failed');
+  });
+
+  it('records the gate reason on the fail record when the product fails validation', async () => {
+    mockExistsSync.mockImplementation((p: unknown) => !String(p).startsWith('/tmp/img'));
+    mockReadProductQueue.mockReturnValue([makeProduct()]);
+    await produceAllVideos();
+    expect(lastWrittenQueue()[0]?.failHistory?.at(-1)?.error).toBe(
+      'Input validation failed: Only 0 images exist on disk (need 2)',
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -413,13 +520,13 @@ describe('resolveGeneratorSelection', () => {
 
 describe('produceVideo — provider routing', () => {
   it('records the generator that produced the file', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: true })),
     );
-    expect(result?.generationMethod).toBe('kling');
+    expect(videoOf(outcome).generationMethod).toBe('kling');
   });
 
   it('hands the generator the product id alongside the assembly input', async () => {
@@ -434,7 +541,7 @@ describe('produceVideo — provider routing', () => {
   });
 
   it('falls back on an unavailable primary and records the fallback', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
@@ -443,11 +550,11 @@ describe('produceVideo — provider routing', () => {
         fakeGenerator('ffmpeg-slideshow', { ok: true }),
       ),
     );
-    expect(result?.generationMethod).toBe('ffmpeg-slideshow');
+    expect(videoOf(outcome).generationMethod).toBe('ffmpeg-slideshow');
   });
 
   it('falls back on a timeout', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
@@ -456,7 +563,7 @@ describe('produceVideo — provider routing', () => {
         fakeGenerator('ffmpeg-slideshow', { ok: true }),
       ),
     );
-    expect(result?.generationMethod).toBe('ffmpeg-slideshow');
+    expect(videoOf(outcome).generationMethod).toBe('ffmpeg-slideshow');
   });
 
   // The three above drive fake generators, so they prove the dispatcher honours
@@ -466,13 +573,13 @@ describe('produceVideo — provider routing', () => {
   // one of these ended as `error` and no fallback ran.
   it('hands a timed-out slideshow encode to the fallback', async () => {
     mockAssembleVideo.mockResolvedValue({ ok: false, reason: 'ffmpeg-timeout' });
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(createSlideshowGenerator(), fakeGenerator('kling', { ok: true })),
     );
-    expect(result?.generationMethod).toBe('kling');
+    expect(videoOf(outcome).generationMethod).toBe('kling');
   });
 
   it('does not hand a plainly failed slideshow encode to the fallback', async () => {
@@ -491,49 +598,49 @@ describe('produceVideo — provider routing', () => {
   it('does NOT fall back on a rejection — that would publish what was refused', async () => {
     const fallback = fakeGenerator('ffmpeg-slideshow', { ok: true });
     const spy = vi.spyOn(fallback, 'generate');
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: false, kind: 'rejected' }), fallback),
     );
-    expect(result).toBeNull();
+    expect(outcome.ok).toBe(false);
     expect(spy).not.toHaveBeenCalled();
   });
 
   it('does NOT fall back on an error — the output path may be half written', async () => {
     const fallback = fakeGenerator('ffmpeg-slideshow', { ok: true });
     const spy = vi.spyOn(fallback, 'generate');
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: false, kind: 'error' }), fallback),
     );
-    expect(result).toBeNull();
+    expect(outcome.ok).toBe(false);
     expect(spy).not.toHaveBeenCalled();
   });
 
   it('returns null when a fallback-eligible failure has no fallback configured', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: false, kind: 'unavailable' })),
     );
-    expect(result).toBeNull();
+    expect(outcome.ok).toBe(false);
   });
 
   it('stops after one hop — a failing fallback is not retried', async () => {
     const fallback = fakeGenerator('ffmpeg-slideshow', { ok: false, kind: 'unavailable' });
     const spy = vi.spyOn(fallback, 'generate');
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: false, kind: 'unavailable' }), fallback),
     );
-    expect(result).toBeNull();
+    expect(outcome.ok).toBe(false);
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
@@ -592,58 +699,58 @@ describe('produceVideo — A/B sampling', () => {
   }
 
   it('records the alternate arm on the result', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
       ALWAYS,
     );
-    expect(result?.alternate?.generationMethod).toBe('ffmpeg-slideshow');
+    expect(videoOf(outcome).alternate?.generationMethod).toBe('ffmpeg-slideshow');
   });
 
   it('writes the alternate video beside the primary, not over it', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
       ALWAYS,
     );
-    expect(result?.alternate?.videoPath).not.toBe(result?.videoPath);
+    expect(videoOf(outcome).alternate?.videoPath).not.toBe(videoOf(outcome).videoPath);
   });
 
   it('gives the alternate its own thumbnail, so the shipping arm keeps its own', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
       ALWAYS,
     );
-    expect(result?.alternate?.thumbnailPath).not.toBe(result?.thumbnailPath);
+    expect(videoOf(outcome).alternate?.thumbnailPath).not.toBe(videoOf(outcome).thumbnailPath);
   });
 
   it('names the alternate video with the .alt marker', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
       ALWAYS,
     );
-    expect(result?.alternate?.videoPath.endsWith('shop-1-final.alt.mp4')).toBe(true);
+    expect(videoOf(outcome).alternate?.videoPath.endsWith('shop-1-final.alt.mp4')).toBe(true);
   });
 
   it('keeps the primary videoPath as the one the poster reads', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: true }), fakeGenerator('ffmpeg-slideshow', { ok: true })),
       ALWAYS,
     );
-    expect(result?.videoPath.endsWith('shop-1-final.mp4')).toBe(true);
+    expect(videoOf(outcome).videoPath.endsWith('shop-1-final.mp4')).toBe(true);
   });
 
   it('hands the alternate generator the redirected output path', async () => {
@@ -672,14 +779,14 @@ describe('produceVideo — A/B sampling', () => {
 
   it('does not sample when the rate is zero', async () => {
     const alt = recordingGenerator('ffmpeg-slideshow');
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: true }), alt.generator),
       0,
     );
-    expect(result?.alternate).toBeUndefined();
+    expect(videoOf(outcome).alternate).toBeUndefined();
   });
 
   it('leaves the alternate generator untouched when the rate is zero', async () => {
@@ -695,14 +802,14 @@ describe('produceVideo — A/B sampling', () => {
   });
 
   it('does not sample when there is no second generator to compare against', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: true })),
       ALWAYS,
     );
-    expect(result?.alternate).toBeUndefined();
+    expect(videoOf(outcome).alternate).toBeUndefined();
   });
 
   it('does not sample against the generator that just carried a fallback', async () => {
@@ -719,7 +826,7 @@ describe('produceVideo — A/B sampling', () => {
   });
 
   it('still returns the primary video when the alternate fails', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
@@ -729,11 +836,11 @@ describe('produceVideo — A/B sampling', () => {
       ),
       ALWAYS,
     );
-    expect(result?.videoPath.endsWith('shop-1-final.mp4')).toBe(true);
+    expect(videoOf(outcome).videoPath.endsWith('shop-1-final.mp4')).toBe(true);
   });
 
   it('omits the alternate record when the alternate fails', async () => {
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
@@ -743,7 +850,7 @@ describe('produceVideo — A/B sampling', () => {
       ),
       ALWAYS,
     );
-    expect(result?.alternate).toBeUndefined();
+    expect(videoOf(outcome).alternate).toBeUndefined();
   });
 
   it('does not log an error for a failed alternate — the product still shipped', async () => {
@@ -762,14 +869,14 @@ describe('produceVideo — A/B sampling', () => {
 
   it('never samples a product whose primary failed outright', async () => {
     const alt = recordingGenerator('ffmpeg-slideshow');
-    const result = await produceVideo(
+    const outcome = await produceVideo(
       makeProduct(),
       makeScript(),
       makeManifest(),
       selectionOf(fakeGenerator('kling', { ok: false, kind: 'rejected' }), alt.generator),
       ALWAYS,
     );
-    expect(result).toBeNull();
+    expect(outcome.ok).toBe(false);
   });
 
   it('defaults the rate to off when config omits abSampleRate', async () => {
