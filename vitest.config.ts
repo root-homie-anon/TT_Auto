@@ -11,6 +11,9 @@ export default defineConfig({
       // Component tests declare `@vitest-environment jsdom` per file; the suite
       // default stays node so the 43 non-DOM files pay nothing for it.
       'dashboard/src/**/__tests__/**/*.test.tsx',
+      // `scripts/` was in the coverage scope but not the run scope, so a test
+      // file placed beside an operator entry point would never have executed.
+      'scripts/**/__tests__/**/*.test.ts',
     ],
     coverage: {
       provider: 'v8',

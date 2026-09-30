@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { readFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { getProjectRoot, loadConfig, validateEnvironment } from '../src/shared/config.js';
 import {
   readProductQueue,
@@ -86,7 +87,16 @@ function parseArgs(): {
   };
 }
 
-async function retryProduct(
+/**
+ * Retry one product through the stage its status names, and record the outcome.
+ *
+ * Exported for tests. This is the consumer half of the two outcome contracts
+ * TD7 and TD8 introduced — the stages now report their own structural reason and
+ * this function is what turns that reason into a `FailRecord` and a next status.
+ * Everything below it was pinned when those landed; this call site was not,
+ * because the script could not be imported without running the whole sweep.
+ */
+export async function retryProduct(
   product: QueuedProduct,
   overrides: RetryConfigOverrides | undefined,
 ): Promise<boolean> {
@@ -327,4 +337,16 @@ async function main(): Promise<void> {
   }
 }
 
-main();
+/*
+ * Run only when this file is the process entry point.
+ *
+ * It used to call `main()` unconditionally at import time, which is why the
+ * largest untested unit in the repo had no test file: importing it to reach
+ * `retryProduct` would acquire the pipeline lock, read real state and start
+ * retrying products. The guard compares the resolved entry path rather than
+ * testing for a bare `import.meta.main`, which Node does not define.
+ */
+const entry = process.argv[1];
+if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
+  main();
+}
