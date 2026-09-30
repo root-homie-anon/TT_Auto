@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import { readFileSync, existsSync } from 'fs';
+import { resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { updatePerformance } from '../src/analyst/index.js';
 import { readPosted } from '../src/shared/state.js';
 import {
@@ -16,7 +18,7 @@ import {
  * where it is tested; see that module for why each rejection exists.
  */
 
-function printUsage(): void {
+export function printUsage(): void {
   for (const line of UPDATE_PERF_USAGE_LINES) {
     console.log(line);
   }
@@ -35,7 +37,7 @@ function printUsage(): void {
   }
 }
 
-function runBulk(filePath: string): void {
+export function runBulk(filePath: string): void {
   if (!existsSync(filePath)) {
     console.error(`File not found: ${filePath}`);
     process.exit(1);
@@ -83,12 +85,14 @@ function runBulk(filePath: string): void {
   if (missing > 0) {
     // Previously these counted as updates, so an import whose ids were all stale
     // printed the same line as one that worked.
-    console.error(`${missing} product id${missing === 1 ? '' : 's'} were not in the posted log`);
+    console.error(
+      `${missing} product id${missing === 1 ? ' was' : 's were'} not in the posted log`,
+    );
     process.exit(1);
   }
 }
 
-function main(): void {
+export function main(): void {
   const parsed = parseMetricsArgs(process.argv.slice(2));
 
   switch (parsed.kind) {
@@ -114,4 +118,21 @@ function main(): void {
   }
 }
 
-main();
+/**
+ * Operator entry point, run only when this file *is* the process entry.
+ *
+ * It used to call `main()` unconditionally at import time, so none of the seams
+ * above could be reached from a test: importing the module to exercise `runBulk`
+ * would read argv and, on the `usage` path, the real posted log. The decisions
+ * were already covered — `shared/metrics-args.ts` is pure and tested — but the
+ * half deciding whether anything is WRITTEN, and the exit code the operator's
+ * shell sees, were not.
+ *
+ * The guard compares the resolved entry path rather than testing for a bare
+ * `import.meta.main`, which Node does not define. Mirrors run-retry.ts,
+ * run-pipeline.ts and update-commission.ts.
+ */
+const entry = process.argv[1];
+if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
+  main();
+}

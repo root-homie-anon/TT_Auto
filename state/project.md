@@ -6,7 +6,7 @@
 **Root:** `/Users/macmini/projects/TT_Auto`
 
 ## Status
-**Pipeline is built end-to-end and working.** All five phases of `docs/architecture/phased-build-plan.md` have shipped (see git log: `feat: phase 1`, `feat: implement phases 2-5`, and subsequent hardening commits). Error recovery (retry + dead-letter + file locking), pilot-aware captions, and a 99-test Vitest suite are also in. Working tree is clean on `main`.
+**Pipeline is built end-to-end and working.** All five phases of `docs/architecture/phased-build-plan.md` have shipped (see git log: `feat: phase 1`, `feat: implement phases 2-5`, and subsequent hardening commits). Error recovery (retry + dead-letter + file locking), pilot-aware captions, and a Vitest suite measured at **1531 tests across 64 files** on 2026-09-30 are also in (this line read "99-test" until then, which had been stale for months — measure it, do not carry it forward). Working tree is clean on `main`.
 
 Current phase: **Operational hardening + daily-run discipline.** The phased plan solved correctness and reliability. What remains is automation, observability in the dashboard, and the missing pieces the plan explicitly excluded (auto-posting, TikTok analytics ingest, retry-from-previous-run).
 
