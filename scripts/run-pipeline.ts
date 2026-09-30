@@ -22,6 +22,7 @@ import {
 } from '../src/shared/state.js';
 import type { PipelineStage } from '../src/shared/types.js';
 import { resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { getProjectRoot, loadConfig, validateEnvironment } from '../src/shared/config.js';
 import { acquireLock, releaseLock, getLockInfo } from '../src/shared/lock.js';
 import {
@@ -69,7 +70,7 @@ function printSummary(stats: {
   console.log(line);
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   console.log('\n=== Health is Wealth — Full Pipeline ===\n');
 
   validateEnvironment();
@@ -280,4 +281,17 @@ async function main(): Promise<void> {
   }
 }
 
-main();
+/*
+ * Run only when this file is the process entry point.
+ *
+ * It used to call `main()` unconditionally at import time, which is why the
+ * pipeline's own entry point had no test file: importing it to reach `main`
+ * would validate the environment, acquire the pipeline lock and start doing
+ * real research. Same guard and same reason as `run-retry.ts` — the resolved
+ * entry path is compared rather than testing for a bare `import.meta.main`,
+ * which Node does not define.
+ */
+const entry = process.argv[1];
+if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
+  void main();
+}
