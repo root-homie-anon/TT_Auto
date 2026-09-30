@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import { readFileSync, existsSync } from 'fs';
+import { resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { readProductQueue, writeProductQueue } from '../src/shared/state.js';
 import {
   parseCommissionArgs,
@@ -15,7 +17,7 @@ import type { QueuedProduct } from '../src/shared/types.js';
  * the file, printing, exiting, and the single write.
  */
 
-function printUsage(): void {
+export function printUsage(): void {
   console.log('Set commission rates for queued products.\n');
   console.log('Usage:');
   console.log('  tsx scripts/update-commission.ts <product-id> <rate>');
@@ -42,7 +44,7 @@ function fail(message: string): never {
 }
 
 /** Apply validated rates to the queue in memory. Returns how many rows changed. */
-function applyRates(queue: QueuedProduct[], rates: ReadonlyMap<string, number>): number {
+export function applyRates(queue: QueuedProduct[], rates: ReadonlyMap<string, number>): number {
   let updated = 0;
   for (const product of queue) {
     const rate = rates.get(product.tiktokShopId);
@@ -54,7 +56,7 @@ function applyRates(queue: QueuedProduct[], rates: ReadonlyMap<string, number>):
   return updated;
 }
 
-function readEntries(filePath: string): unknown {
+export function readEntries(filePath: string): unknown {
   let raw: string;
   try {
     raw = readFileSync(filePath, 'utf-8');
@@ -69,7 +71,7 @@ function readEntries(filePath: string): unknown {
   }
 }
 
-function runBulk(filePath: string): void {
+export function runBulk(filePath: string): void {
   if (!existsSync(filePath)) {
     fail(`File not found: ${filePath}`);
   }
@@ -113,7 +115,7 @@ function runBulk(filePath: string): void {
   console.log(`\nUpdated ${updated} product${updated === 1 ? '' : 's'}`);
 }
 
-function runSingle(productId: string, rate: number): void {
+export function runSingle(productId: string, rate: number): void {
   const queue = readProductQueue();
   if (!queue.some((p) => p.tiktokShopId === productId)) {
     fail(`Product ${productId} not found in queue`);
@@ -124,7 +126,7 @@ function runSingle(productId: string, rate: number): void {
   console.log(`\nUpdated ${updated} product${updated === 1 ? '' : 's'}`);
 }
 
-function main(): void {
+export function main(): void {
   const parsed = parseCommissionArgs(process.argv.slice(2));
 
   switch (parsed.kind) {
@@ -143,4 +145,20 @@ function main(): void {
   }
 }
 
-main();
+/*
+ * Run only when this file is the process entry point.
+ *
+ * It used to call `main()` unconditionally at import time, so none of the effect
+ * seams above could be reached from a test: importing the module to exercise
+ * `runBulk` would read argv, read the real product queue, and write it back. The
+ * decisions were already covered — `shared/commission-args.ts` is pure and
+ * tested — but the half that decides whether anything is *written* was not.
+ *
+ * The guard compares the resolved entry path rather than testing for a bare
+ * `import.meta.main`, which Node does not define. Mirrors run-retry.ts and
+ * run-pipeline.ts.
+ */
+const entry = process.argv[1];
+if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
+  main();
+}
