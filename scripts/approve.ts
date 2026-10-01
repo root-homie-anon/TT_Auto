@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import { resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { readLastRun, readVideoQueue } from '../src/shared/state.js';
 import { APPROVAL_WINDOW_HOURS, cancelApproval, writeApproval } from '../src/shared/approval.js';
 import { resolveApprovalSelection } from '../src/poster/approve-cli.js';
@@ -13,7 +15,7 @@ import { resolveApprovalSelection } from '../src/poster/approve-cli.js';
  * All selection logic lives in `src/poster/approve-cli.ts` (tested); this shell
  * only parses argv, reads state, and reports.
  */
-function listQueue(): void {
+export function listQueue(): void {
   const runId = readLastRun()?.runId;
   console.log(`Current run: ${runId ?? '(no pipeline run found)'}`);
   const queue = readVideoQueue();
@@ -27,7 +29,7 @@ function listQueue(): void {
   }
 }
 
-function printUsage(): void {
+export function printUsage(): void {
   console.log("Approve the current run's videos for auto-posting (writes the gate file).\n");
   console.log('Usage:');
   console.log('  tsx scripts/approve.ts <videoId> [<videoId> ...]   approve specific videos');
@@ -40,7 +42,7 @@ function printUsage(): void {
   listQueue();
 }
 
-function main(): void {
+export function main(): void {
   const args = process.argv.slice(2);
 
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
@@ -91,4 +93,19 @@ function main(): void {
   }
 }
 
-main();
+/**
+ * Entry-point guard, so the module can be imported without approving anything.
+ *
+ * This shell writes the gate file that authorizes real posting, and it calls
+ * `process.exit(1)` on a bad selection — so importing it to reach `main()`
+ * used to both write `state/approval.json` and kill the test runner. That is
+ * why this file had no test: the only way to reach the write was to perform it.
+ *
+ * The guard compares the resolved entry path rather than testing for a bare
+ * `import.meta.main`, which Node does not define. Mirrors clean-output.ts,
+ * run-retry.ts, run-pipeline.ts, update-commission.ts and update-performance.ts.
+ */
+const entry = process.argv[1];
+if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
+  main();
+}
