@@ -1,8 +1,26 @@
 import 'dotenv/config';
+import { resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { readProductQueue, readVideoQueue, readLastRun } from '../src/shared/state.js';
 import { getDailyBriefing } from '../src/content-manager/index.js';
 
-function main(): void {
+/**
+ * Queue status entry point (`npm run queue`). The only pure read among the ten
+ * operator entry points: it writes nothing and takes no lock, so what is worth
+ * pinning is the triage it performs rather than any side effect.
+ *
+ * Two of its groupings are decisions, not formatting. `failed` is the three
+ * retryable stage failures and deliberately excludes `dead_letter`, which gets
+ * its own section — conflating them would tell the operator to `npm run retry`
+ * products that the retry policy will never pick up. And a product counted in
+ * the status tally is not necessarily listed below it: the tally covers every
+ * status, the sections cover five.
+ *
+ * The guard compares the resolved entry path rather than testing for a bare
+ * `import.meta.main`, which Node does not define. Mirrors the other guarded
+ * entry points.
+ */
+export function main(): void {
   console.log('\n=== Health is Wealth — Queue Status ===\n');
 
   // Product queue
@@ -79,4 +97,7 @@ function main(): void {
   console.log('\n' + getDailyBriefing());
 }
 
-main();
+const entry = process.argv[1];
+if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
+  main();
+}
