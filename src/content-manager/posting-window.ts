@@ -37,22 +37,32 @@ export function isAtWeeklyLimit(postsThisWeek: number, maxPerWeek: number): bool
 
 /**
  * The instant the weekly cap next frees a slot under rolling-window enforcement:
- * exactly {@link WEEK_WINDOW_DAYS} after the *oldest* post currently inside the
- * trailing window — the first one to roll off. That is precisely the moment
- * {@link postsInTrailingWeek} drops below the cap.
+ * {@link WEEK_WINDOW_DAYS} after the post whose roll-off takes the trailing-week
+ * count *below* `maxPerWeek`. That is the moment {@link isAtWeeklyLimit} stops
+ * answering true, which is what "next slot frees" means to an operator.
+ *
+ * It is keyed off the oldest post only when the count is exactly at the cap.
+ * The count can exceed the cap — the cap is enforced when a video is *packaged*
+ * (`buildPostingPackage`), not when it is posted, so a queue that accumulated
+ * across weeks can be posted in one batch. With a surplus of `n`, the oldest
+ * `n + 1` posts must roll off before a slot exists, so the answer is keyed off
+ * the `n`-th oldest (0-indexed) rather than the first.
  *
  * `postsThisWeek` is expected to be the already-windowed set (the output of
- * {@link postsInTrailingWeek}). Returns `null` for an empty set — no posts are
- * counting, so there is nothing to free.
+ * {@link postsInTrailingWeek}). Returns `null` when no posts are counting, and
+ * when the count is already under the cap — in both cases a slot is free now
+ * and there is nothing to wait for.
  */
-export function nextSlotFreesAt(postsThisWeek: PostedVideo[]): Date | null {
-  if (postsThisWeek.length === 0) {
+export function nextSlotFreesAt(postsThisWeek: PostedVideo[], maxPerWeek: number): Date | null {
+  const surplus = postsThisWeek.length - maxPerWeek;
+  if (postsThisWeek.length === 0 || surplus < 0) {
     return null;
   }
-  const oldest = postsThisWeek.reduce((min, p) =>
-    new Date(p.postedAt) < new Date(min.postedAt) ? p : min,
+  const ascending = [...postsThisWeek].sort(
+    (a, b) => new Date(a.postedAt).getTime() - new Date(b.postedAt).getTime(),
   );
-  const frees = new Date(oldest.postedAt);
+  const lastToRollOff = ascending[surplus]!;
+  const frees = new Date(lastToRollOff.postedAt);
   frees.setDate(frees.getDate() + WEEK_WINDOW_DAYS);
   return frees;
 }

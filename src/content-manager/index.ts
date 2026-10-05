@@ -180,7 +180,10 @@ export function getDailyBriefing(): string {
     '--- Daily Briefing ---',
     `Videos ready to post: ${videoQueue.length}`,
     `Posted this week: ${postsThisWeek.length}/${config.channel.maxVideosPerWeek}`,
-    `Remaining slots: ${remaining}`,
+    // Clamped because the count can exceed the cap (it is enforced at packaging,
+    // not at posting) and there is no such thing as a negative slot. The line
+    // above already shows the overage, so nothing is hidden by the clamp.
+    `Remaining slots: ${Math.max(0, remaining)}`,
   ];
 
   if (videoQueue.length > 0) {
@@ -190,7 +193,7 @@ export function getDailyBriefing(): string {
   }
 
   if (remaining <= 0) {
-    const frees = nextSlotFreesAt(postsThisWeek);
+    const frees = nextSlotFreesAt(postsThisWeek, config.channel.maxVideosPerWeek);
     if (frees) {
       lines.push(`Next slot frees: ${frees.toLocaleString()}`);
     }
