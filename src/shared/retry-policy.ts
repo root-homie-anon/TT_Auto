@@ -258,7 +258,15 @@ export function isStructuralFailure(status: FailedStatus, errorString: string): 
  */
 export function wasRetriedInRun(lastRetryAt: string | undefined, runStartTime: Date): boolean {
   if (!lastRetryAt) return false;
-  return new Date(lastRetryAt).getTime() >= runStartTime.getTime();
+  const retriedAt = new Date(lastRetryAt).getTime();
+  // An unparseable stamp means the last retry time is UNKNOWN, and a guard that
+  // cannot verify must not authorize. Every comparison against NaN is false, so the
+  // bare `>=` reported "not retried during this run" for a corrupt stamp and silently
+  // repealed the one-retry-per-run invariant this function exists to hold.
+  // `lastRetryAt` is read straight off product-queue.json by `readJson` with no
+  // validation, so an older file format or a hand-edit reaches here.
+  if (!Number.isFinite(retriedAt)) return true;
+  return retriedAt >= runStartTime.getTime();
 }
 
 /**

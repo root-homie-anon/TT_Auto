@@ -160,7 +160,16 @@ export function getRetryableProducts(
     if (product.lastRetryAt) {
       const lastRetry = new Date(product.lastRetryAt).getTime();
       const cooldownMs = policy.cooldownMinutes * 60 * 1000;
-      if (now.getTime() - lastRetry < cooldownMs) continue;
+      // Deliberately NOT failed closed on an unparseable stamp, unlike `wasRetriedInRun`
+      // below. Refusing the product here would STRAND it: the stamp is only ever rewritten
+      // by a retry, so a product the cooldown rejects on a corrupt stamp is never retried
+      // and never dead-lettered either. Treating an unknown stamp as "no cooldown
+      // information" keeps it eligible for the manual runner, which retries it once and
+      // rewrites the stamp, self-healing the record — while the in-run sweep still guards
+      // it out via `wasRetriedInRun`. The `isFinite` test changes nothing on its own (a
+      // NaN comparison was already false); it is here so the case reads as a decision
+      // rather than as an oversight, and it is pinned by its own tests.
+      if (Number.isFinite(lastRetry) && now.getTime() - lastRetry < cooldownMs) continue;
     }
 
     // Consecutive-retry guard (B4): never retry a product twice within one run window

@@ -431,6 +431,93 @@ describe('getRetryableProducts', () => {
     expect(getRetryableProducts(NOW, undefined, runStart)).toHaveLength(1);
   });
 
+  // ── An unparseable lastRetryAt: the two guards point OPPOSITE ways ───────
+  /*
+   * `lastRetryAt` is read straight off product-queue.json by `readJson` with no
+   * validation, so an older file format or a hand-edit reaches both guards as a string
+   * that `new Date()` cannot parse. Every comparison against NaN is false, which used to
+   * make BOTH guards answer "go ahead".
+   *
+   * The resolution is deliberately asymmetric, and these tests are what pin it:
+   *
+   *   - The in-run guard (`wasRetriedInRun`) now fails CLOSED. It protects a stated
+   *     invariant — one retry per product per run — and a guard that cannot verify must
+   *     not authorize.
+   *   - The per-stage cooldown does NOT fail closed. Refusing the product there would
+   *     strand it forever: the stamp is only ever rewritten BY a retry, so a product the
+   *     cooldown rejects is never retried and never dead-lettered either. Leaving it
+   *     eligible means the manual runner retries it once, rewrites the stamp, and the
+   *     record self-heals.
+   *
+   * Together: inside a pipeline run the product is held back, and the manual sweep is
+   * what repairs it. Neither direction is an accident and both are asserted.
+   */
+  it.each(['not-a-date', 'yesterday', '2026-13-45T99:99:99Z'])(
+    'leaves a product with an unparseable lastRetryAt eligible for the manual sweep (%s)',
+    (corrupt) => {
+      const product = makeProduct({
+        status: 'script_failed',
+        retryCount: 1,
+        lastRetryAt: corrupt,
+        failHistory: [makeFailRecord('script_failed', 'Script generation failed: 503', 1)],
+      });
+      setupQueue([product]);
+
+      expect(getRetryableProducts(NOW, undefined /* no run window */)).toHaveLength(1);
+    },
+  );
+
+  it.each(['not-a-date', 'yesterday', '2026-13-45T99:99:99Z'])(
+    'guards that same product out of the in-run sweep instead of retrying it again (%s)',
+    (corrupt) => {
+      const runStart = new Date(NOW.getTime() - 10 * 60 * 1000);
+      const product = makeProduct({
+        status: 'script_failed',
+        retryCount: 1,
+        lastRetryAt: corrupt,
+        failHistory: [makeFailRecord('script_failed', 'Script generation failed: 503', 1)],
+      });
+      setupQueue([product]);
+
+      expect(getRetryableProducts(NOW, undefined, runStart)).toHaveLength(0);
+    },
+  );
+
+  /*
+   * The control the two blocks above need. Both assert a length against a corrupt stamp,
+   * and a sweep that returned [] for every input — or [product] for every input — would
+   * satisfy one of them for the wrong reason. This pins that the SAME product with a
+   * VALID recent stamp is still refused by the cooldown, so the manual-sweep result above
+   * is specifically about the corrupt stamp and not about the fixture being eligible
+   * regardless.
+   */
+  it('still enforces the cooldown for the same product with a valid recent stamp', () => {
+    const product = makeProduct({
+      status: 'script_failed',
+      retryCount: 1,
+      lastRetryAt: new Date(NOW.getTime() - 60 * 1000).toISOString(), // 1 min < 5 min cooldown
+      failHistory: [makeFailRecord('script_failed', 'Script generation failed: 503', 1)],
+    });
+    setupQueue([product]);
+
+    expect(getRetryableProducts(NOW, undefined)).toHaveLength(0);
+  });
+
+  it('is not rescued by a healthy retryCount when the stamp itself is corrupt', () => {
+    // retryCount is a separate, parseable field; the gate that distrusts timing data is
+    // the stamp, so a plausible-looking retryCount must not substitute for it.
+    const runStart = new Date(NOW.getTime() - 10 * 60 * 1000);
+    const product = makeProduct({
+      status: 'assets_failed',
+      retryCount: 1,
+      lastRetryAt: 'not-a-date',
+      failHistory: [makeFailRecord('assets_failed', 'Detail fetch failed: 429', 1)],
+    });
+    setupQueue([product]);
+
+    expect(getRetryableProducts(NOW, undefined, runStart)).toHaveLength(0);
+  });
+
   // ── Mixed queue — only eligible products returned ────────────────────────
 
   it('returns only eligible products from a mixed queue', () => {

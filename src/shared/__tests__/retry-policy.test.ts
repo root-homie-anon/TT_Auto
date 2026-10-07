@@ -45,6 +45,52 @@ describe('wasRetriedInRun (B4 consecutive-retry guard)', () => {
     const retriedAt = new Date(RUN_START.getTime() + 1 * 60 * 1000).toISOString();
     expect(wasRetriedInRun(retriedAt, RUN_START)).toBe(true);
   });
+
+  /*
+   * An unparseable `lastRetryAt` — the stamp is read straight off product-queue.json
+   * with no validation, so an older file format or a hand-edit lands here.
+   *
+   * Every comparison against NaN is false, so the original `>=` answered "not retried
+   * during this run" for all three of these and silently repealed the invariant this
+   * guard exists to hold. A guard that cannot verify must not authorize, so an unknown
+   * stamp now reads as "already retried". The per-stage cooldown in
+   * `getRetryableProducts` deliberately does NOT fail closed the same way — see its
+   * own tests in retry-sweep.test.ts for why failing closed there would strand the
+   * product instead of self-healing it.
+   */
+  it.each(['not-a-date', 'yesterday', '2026-13-45T99:99:99Z'])(
+    'guards out a product whose lastRetryAt cannot be parsed (%s)',
+    (corrupt) => {
+      expect(wasRetriedInRun(corrupt, RUN_START)).toBe(true);
+    },
+  );
+
+  // The control for the three above: the guard must still be ABLE to return false, or
+  // they would pass against a function that was hard-wired to true.
+  it('still reports a parseable pre-window retry as outside this run', () => {
+    const before = new Date(RUN_START.getTime() - 60 * 1000).toISOString();
+    expect(wasRetriedInRun(before, RUN_START)).toBe(false);
+  });
+
+  // An absent stamp and an unparseable one are now treated OPPOSITELY, which is the
+  // whole point: absent means "never retried", corrupt means "cannot tell".
+  it('distinguishes an absent stamp from an unparseable one', () => {
+    expect(wasRetriedInRun(undefined, RUN_START)).toBe(false);
+    expect(wasRetriedInRun('not-a-date', RUN_START)).toBe(true);
+  });
+
+  // A date-shaped but non-ISO stamp PARSES (to 2026-07-10 under US month/day order)
+  // rather than failing, so it is not rescued by the isFinite guard and is not meant to
+  // be. Pinned so the distinction between "corrupt" and "misparsed" stays visible: this
+  // one is answered by arithmetic on a real timestamp.
+  it('treats a non-ISO but parseable stamp as a real timestamp, not as corrupt', () => {
+    // 2026-05-10 under US month/day order — a real timestamp, and one that falls BEFORE
+    // RUN_START, so it answers `false` where a corrupt stamp answers `true`. That is
+    // what makes this a distinction rather than a coincidence.
+    const nonIso = '05/10/2026 11:30';
+    expect(Number.isFinite(new Date(nonIso).getTime())).toBe(true);
+    expect(wasRetriedInRun(nonIso, RUN_START)).toBe(false);
+  });
 });
 
 // ─── §6 stage-wide ffmpeg halt ────────────────────────────────────────────────
