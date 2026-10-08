@@ -31,7 +31,13 @@ vi.mock('../config.js', () => ({
   }),
 }));
 
-import { trimErrors, writeLastRun, readLastRun, getRetryableProducts } from '../state.js';
+import {
+  trimErrors,
+  appendError,
+  writeLastRun,
+  readLastRun,
+  getRetryableProducts,
+} from '../state.js';
 import type { PipelineError, LastRun, QueuedProduct, FailRecord } from '../types.js';
 
 function makeError(daysOld: number, agent = 'researcher'): PipelineError {
@@ -154,6 +160,149 @@ describe('trimErrors', () => {
     expect(written.length).toBeGreaterThan(0);
   });
 });
+
+/**
+ * `appendError` enforces retention too, and this is where that is pinned.
+ *
+ * `trimErrors()` has exactly one production caller, `run-pipeline.ts:85`. The
+ * backlog's TD2 asked whether the sweep was wired and checked that one call
+ * site, which is true but is not the question: `appendError` is reached from
+ * the scriptwriter, the video producer, the asset collector and the lock, and
+ * `run-retry.ts` / `run-video.ts` / `run-researcher.ts` drive those agents
+ * without importing `trimErrors` at all. So `state/errors.json` grew without
+ * bound on every entry point except the daily pipeline — and the retry sweep,
+ * the one that runs because things are already failing, was the fastest-
+ * growing of them.
+ */
+describe('appendError — retention on the write path', () => {
+  beforeEach(() => {
+    mockReadFileSync.mockReset();
+    mockWriteFileSync.mockReset();
+    mockExistsSync.mockReset().mockReturnValue(true);
+    mockMkdirSync.mockReset().mockReturnValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** The entries `appendError` wrote back out. */
+  function written(): PipelineError[] {
+    return JSON.parse(mockWriteFileSync.mock.calls[0]?.[1] as string) as PipelineError[];
+  }
+
+  function existingErrors(errors: PipelineError[]): void {
+    mockReadFileSync.mockReturnValue(JSON.stringify(errors));
+  }
+
+  it('keeps the error it was given', () => {
+    existingErrors([]);
+
+    appendError(makeError(0, 'poster'));
+
+    expect(written().map((e) => e.agent)).toEqual(['poster']);
+  });
+
+  it('keeps entries still inside the window', () => {
+    existingErrors([makeError(1, 'researcher'), makeError(6, 'scriptwriter')]);
+
+    appendError(makeError(0, 'poster'));
+
+    expect(written().map((e) => e.agent)).toEqual(['researcher', 'scriptwriter', 'poster']);
+  });
+
+  it('drops entries past the window instead of accumulating them', () => {
+    existingErrors([makeError(8, 'researcher'), makeError(30, 'video-producer')]);
+
+    appendError(makeError(0, 'poster'));
+
+    expect(written().map((e) => e.agent)).toEqual(['poster']);
+  });
+
+  it('does not grow without bound when the sweep is never called', () => {
+    existingErrors(Array.from({ length: 500 }, () => makeError(9, 'video-producer')));
+
+    appendError(makeError(0, 'poster'));
+
+    expect(written()).toHaveLength(1);
+  });
+
+  it('appends the new error last, so the log stays chronological', () => {
+    existingErrors([makeError(2, 'researcher')]);
+
+    appendError(makeError(0, 'poster'));
+
+    expect(written().at(-1)?.agent).toBe('poster');
+  });
+
+  it('writes exactly once', () => {
+    existingErrors([makeError(9, 'researcher')]);
+
+    appendError(makeError(0, 'poster'));
+
+    expect(mockWriteFileSync).toHaveBeenCalledOnce();
+  });
+});
+
+/**
+ * Both retention paths keep an entry whose timestamp will not parse.
+ *
+ * `new Date('nonsense') > cutoff` is false — every comparison against an
+ * invalid date is — so the natural spelling of this filter discards exactly
+ * the entries whose timestamp is already suspect. No in-tree writer can
+ * produce one, since every call site passes `new Date().toISOString()`, but
+ * `state/errors.json` is a plain file an operator edits and `readJson` does
+ * not validate it. For a diagnostic log the safe direction is to retain what
+ * cannot be dated.
+ */
+describe('retention — an unparseable timestamp', () => {
+  const UNDATED: PipelineError = {
+    timestamp: 'not-a-date',
+    agent: 'video-producer',
+    message: 'ffmpeg exited 1',
+  };
+
+  beforeEach(() => {
+    mockReadFileSync.mockReset();
+    mockWriteFileSync.mockReset();
+    mockExistsSync.mockReset().mockReturnValue(true);
+    mockMkdirSync.mockReset().mockReturnValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('survives an explicit sweep', () => {
+    mockReadFileSync.mockReturnValue(JSON.stringify([UNDATED, makeError(30)]));
+
+    trimErrors();
+
+    const kept = JSON.parse(mockWriteFileSync.mock.calls[0]?.[1] as string) as PipelineError[];
+    expect(kept).toEqual([UNDATED]);
+  });
+
+  it('survives a later append', () => {
+    mockReadFileSync.mockReturnValue(JSON.stringify([UNDATED]));
+
+    appendError(makeError(0, 'poster'));
+
+    const kept = JSON.parse(mockWriteFileSync.mock.calls[0]?.[1] as string) as PipelineError[];
+    expect(kept.map((e) => e.agent)).toEqual(['video-producer', 'poster']);
+  });
+
+  /**
+   * The control. If `new Date('not-a-date')` ever started comparing as recent,
+   * both cases above would pass for the wrong reason.
+   */
+  it('really does compare as false against the cutoff, which is why the guard is needed', () => {
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - 7);
+
+    expect(new Date(UNDATED.timestamp) > cutoff).toBe(false);
+  });
+});
+
 
 describe('writeLastRun / readLastRun — stage heartbeat', () => {
   beforeEach(() => {

@@ -88,19 +88,63 @@ export function readErrors(): PipelineError[] {
   return readJson('errors.json', []);
 }
 
-export function appendError(error: PipelineError): void {
-  const errors = readErrors();
-  errors.push(error);
-  writeJson('errors.json', errors);
-}
-
 const ERROR_RETENTION_DAYS = 7;
 
-export function trimErrors(): void {
-  const errors = readErrors();
+function retentionCutoff(): Date {
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - ERROR_RETENTION_DAYS);
-  const trimmed = errors.filter((e) => new Date(e.timestamp) > cutoff);
+  return cutoff;
+}
+
+/**
+ * True when an entry is young enough to keep.
+ *
+ * An entry whose timestamp will not parse is **kept**, not dropped. The
+ * obvious spelling of this filter — `new Date(e.timestamp) > cutoff` — reads
+ * as "keep the recent ones" but silently discards those, because every
+ * comparison against an invalid date is false. That makes the entries whose
+ * timestamp is already suspect the first ones to disappear. This is a
+ * diagnostic log, so the safe direction is to retain what we cannot date and
+ * let an operator look at it. No in-tree writer can produce one (every call
+ * site passes `new Date().toISOString()`), but `state/errors.json` is a plain
+ * file an operator edits by hand, and `readJson` does not validate it.
+ */
+function isWithinRetention(error: PipelineError, cutoff: number): boolean {
+  const at = new Date(error.timestamp).getTime();
+  return Number.isNaN(at) || at > cutoff;
+}
+
+export function appendError(error: PipelineError): void {
+  // Retention is enforced here, on the write path, and not only by the daily
+  // sweep. `trimErrors()` has exactly one production caller — run-pipeline.ts
+  // — while `appendError` is reached from the scriptwriter, the video
+  // producer, the asset collector and the lock, every one of which
+  // `run-retry.ts` and `run-video.ts` drive without ever trimming. The retry
+  // sweep is the entry point that runs *because* things are failing, so it is
+  // where the log grows fastest and was the one place the discipline never
+  // reached. Filtering on append makes it structural: a new writer, or a new
+  // entry script, cannot forget to call the sweep.
+  //
+  // Silent by design, unlike `trimErrors()` — this runs once per recorded
+  // error, and an eviction notice per append would bury the errors themselves.
+  const cutoff = retentionCutoff().getTime();
+  const kept = readErrors().filter((e) => isWithinRetention(e, cutoff));
+  kept.push(error);
+  writeJson('errors.json', kept);
+}
+
+/**
+ * Explicit retention sweep, run at the start of the daily pipeline.
+ *
+ * Still worth keeping now that `appendError` also enforces retention: a run
+ * that records no errors never reaches the write path, so without this a log
+ * left behind by a previous version — or by a since-removed writer — would sit
+ * there indefinitely.
+ */
+export function trimErrors(): void {
+  const errors = readErrors();
+  const cutoff = retentionCutoff().getTime();
+  const trimmed = errors.filter((e) => isWithinRetention(e, cutoff));
   if (trimmed.length < errors.length) {
     console.log(`[state] Trimmed ${errors.length - trimmed.length} errors older than ${ERROR_RETENTION_DAYS} days`);
     writeJson('errors.json', trimmed);
