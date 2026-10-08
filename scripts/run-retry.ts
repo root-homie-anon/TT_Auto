@@ -47,10 +47,16 @@ function loadScript(productId: string): ProductScript | null {
  * Resolve the command line into the sweep's inputs.
  *
  * The parsing decisions live in `src/shared/retry-args.ts` so they can be tested;
- * what stays here is the part a test cannot observe — printing, exiting, and
- * layering `config.json` under the flags.
+ * what stays here is the printing, the exiting, and the layering of `config.json`
+ * under the flags.
+ *
+ * Exported for tests, the same one-line move the entry guard was. Those three
+ * things are observable — `process.exit` and the console are injectable seams —
+ * and the one that matters is the `console.warn` loop: a mis-typed `config.json`
+ * retry key is silently ignored, and that warning naming the key and its value is
+ * the only signal an operator ever gets.
  */
-function parseArgs(): {
+export function parseArgs(): {
   statusFilter: string | null;
   productFilter: string | null;
   overrides: RetryConfigOverrides | undefined;
@@ -246,7 +252,16 @@ export async function retryProduct(
   return success;
 }
 
-async function main(): Promise<void> {
+/**
+ * The sweep itself: take the lock, select candidates, retry each, report.
+ *
+ * Exported for the same reason `parseArgs` and `retryProduct` are. Its uncovered
+ * half was never the logic — the eligibility rules live in `retry-policy.ts` and
+ * the selection in `retry-runner.ts`, both real in the tests — it was the
+ * lock-refusal exit, the dry-run short-circuit, the dead-letter listing and the
+ * summary arithmetic that counts a dead-letter separately from a plain failure.
+ */
+export async function main(): Promise<void> {
   const { statusFilter, productFilter, overrides, dryRun } = parseArgs();
 
   console.log('\n=== Health is Wealth — Retry Failed Products ===\n');
