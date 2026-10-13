@@ -1,14 +1,27 @@
 import type { QueuedProduct } from '@/lib/state-reader';
 
-const statusBadge: Record<string, string> = {
-  queued: 'bg-blue-500/20 text-blue-300',
-  assets_ready: 'bg-cyan-500/20 text-cyan-300',
-  assets_failed: 'bg-rose-500/20 text-rose-300',
-  script_ready: 'bg-purple-500/20 text-purple-300',
-  video_ready: 'bg-amber-500/20 text-amber-300',
-  post_ready: 'bg-emerald-500/20 text-emerald-300',
-  posted: 'bg-green-500/20 text-green-300',
-};
+const DEFAULT_STATUS_BADGE = 'bg-gray-700 text-gray-300';
+
+/*
+ * A Map rather than an object literal, so an unrecognised status cannot resolve
+ * to an inherited property. `QueuedProduct.status` is typed plain `string` (not
+ * the pipeline's union) and `state-reader` reads the queue with
+ * `JSON.parse(...) as T` — a cast, not a validator — so any string in
+ * `state/queue.json` reaches this lookup. Indexing a literal with
+ * `'constructor'` (or `'toString'`, `'valueOf'`, `'hasOwnProperty'`) returns a
+ * *truthy* function from the prototype, so the `??` fallback would not fire and
+ * the stringified function would be spliced into `className`. An unknown status
+ * has to degrade to the neutral badge, which is what the fallback is for.
+ */
+const statusBadge: Map<string, string> = new Map([
+  ['queued', 'bg-blue-500/20 text-blue-300'],
+  ['assets_ready', 'bg-cyan-500/20 text-cyan-300'],
+  ['assets_failed', 'bg-rose-500/20 text-rose-300'],
+  ['script_ready', 'bg-purple-500/20 text-purple-300'],
+  ['video_ready', 'bg-amber-500/20 text-amber-300'],
+  ['post_ready', 'bg-emerald-500/20 text-emerald-300'],
+  ['posted', 'bg-green-500/20 text-green-300'],
+]);
 
 function ScoreBar({ label, value, max = 100 }: { label: string; value: number; max?: number }) {
   const pct = Math.min((value / max) * 100, 100);
@@ -63,7 +76,9 @@ export function ProductTable({ products }: { products: QueuedProduct[] }) {
                   </div>
                   <div className="flex items-center gap-2 mt-1">
                     <span className="text-xs text-gray-500">{p.sellerName}</span>
-                    <span className={`px-2 py-0.5 text-xs rounded-full ${statusBadge[p.status] ?? 'bg-gray-700 text-gray-300'}`}>
+                    <span
+                      className={`px-2 py-0.5 text-xs rounded-full ${statusBadge.get(p.status) ?? DEFAULT_STATUS_BADGE}`}
+                    >
                       {p.status.replace(/_/g, ' ')}
                     </span>
                   </div>
