@@ -33,6 +33,41 @@ Deferred until revenue milestone. No backlog items yet.
 
 ## Unscheduled / Tech Debt
 
+- [x] **TD16. `cron-run.sh`'s failure branch was unreachable, so the dated log of an unattended run never said the run failed.** Found 2026-10-13 (autonomous cron) by the defect-shape hunt TD15 asked for instead of a fourth coverage ranking.
+
+  **The defect, in three lines of shell.** The script opens `set -euo pipefail` and then ran:
+
+      npm run pipeline
+      EXIT_CODE=$?
+
+  Under `set -e` a non-zero `npm run pipeline` **aborts the script at that line**. So `EXIT_CODE=$?`, the `else` branch that prints `=== cron-run.sh exited with code N ===`, and the final `exit "${EXIT_CODE}"` were all dead on the one path they exist for. The success branch, which is the path everything was written against, worked.
+
+  **Why it survived.** The failing exit code still propagated — that is what `set -e` does — so from cron's or launchd's side the script behaved exactly as its own header promises ("Propagates the pipeline exit code verbatim"). The half that was broken is the half only a human reads: `exec >> "${LOG_FILE}" 2>&1` makes the dated log the **only** record an unattended run leaves, and on a failure it simply stopped after the pipeline's own output with no verdict line. A failed nightly run and a run still in progress are the same log. That is a direct miss against Phase A's stated goal — "runs unattended, surfaces its own health, and never silently stalls".
+
+  **Probed before it was fixed, against real bash.** The script was copied to a temp root with a `bin/npm` shim first on `PATH`:
+
+      exit 7  ->  script exit=7, log ends at "stub npm: run pipeline"   (no verdict line)
+      exit 0  ->  script exit=0, log ends "=== cron-run.sh completed successfully at ... ==="
+
+  **Fix:** `EXIT_CODE=0` then `npm run pipeline || EXIT_CODE=$?`. On the left of `||` the call is part of a compound command, which `set -e` does not abort on, so the strict-mode discipline is kept rather than traded away.
+
+  **New suite `scripts/__tests__/cron-run-shell.test.ts` — 11 tests, and it executes the real script.** No logic is re-implemented: each test copies `scripts/cron-run.sh` into a `mkdtemp` root, writes a `bin/npm` shim whose exit code it chooses, runs it with `execFileSync('bash', ...)`, and asserts the **exit code the script returned** and the **dated log file it actually wrote**. This is the first test of this entry point; it was previously the only script in the repo with none.
+
+  **Mutations — four, all landing, and two of them changed the work.**
+  - *Revert to the bare call* (the defect): fails **2 of 11**, and which 2 is the finding. The exit-code assertion **passes** under the defect, and so does `does not claim success` — only the two verdict-line assertions move. That is the measurement of why this was invisible.
+  - *Print the verdict unconditionally, dropping the success branch*: fails **1** (`records the success verdict`). Pins both branches, which a file asserting only the failure path would not.
+  - *The sloppier fix — drop `-e` from `set -euo pipefail` and keep the bare call*: **passed 8 of 8** on the first attempt. It is the wrong fix: `set -e` is what aborts the script when `mkdir -p "${LOG_DIR}"` or the `cd` fails, and without it the run carries on and redirects its output at a path it could not create. A third describe now pins the strict-mode line (with a predicate control that it is reading the real file) and rejects a bare `npm run pipeline` at line start; re-run, the sloppier fix fails **2 by name**.
+
+  **Receipts:** suite **1719 -> 1730 passed**, 72 -> **73 files**, 0 failures, exit 0; `npx tsc --noEmit` exit 0 (no lint script in this project). `scripts/cron-run.sh` restored from a `/tmp` `cp` copy after every mutation, `diff -q` byte-identical each time.
+
+- [ ] **TD17. `config.json` carries `pipeline.schedule: "02:00"`, which is undeclared in `AppConfig` and read by nothing — the "configurable" run time is a crontab line.** Filed 2026-10-13 (autonomous cron) while fixing TD16, with the measurement done so the next firing need not redo it.
+
+  **Measured both directions** by walking `config.json` and the `AppConfig` interface body: **0** required interface fields are absent from `config.json`, and exactly **1** config leaf is undeclared — `pipeline.schedule`. A repo-wide grep finds no reader of it; the only other mentions are `state/roadmap.md` and `cron-run.sh`'s own usage comment, which tells the operator to "set StartCalendarInterval to **match** `config.json pipeline.schedule`" — i.e. hand-copy it. So roadmap Phase A's "Daily at a configurable time in `config.json` (`pipeline.schedule`)" is false: editing that key changes nothing, and the real schedule lives in a crontab this repo cannot see.
+
+  **Why it is worth more than deleting one key.** `loadConfig` is a **cast, not a validator**, so an undeclared or mis-typed key is indistinguishable from a correct one at compile time and at runtime. This repo has already paid for that once: D3c records `video.primaryGenerator: "kling"` sitting inert until the moment selection went live, when it would have thrown on every run. A contract test pinning `config.json` against `AppConfig` in both directions catches the next one — the walker is ~40 lines and was already written for this measurement.
+
+  **Not resolved here because the resolution is a call:** declare the key and have something read it, or delete it and say in the roadmap that the crontab owns the schedule. Deleting operator-facing config is not cron's decision.
+
 - [x] **TD15. The coverage floor re-measured after TD14, and the live-logic floor adjudicated: no defect left in it.** Measured 2026-10-12 (autonomous cron) with `npx vitest run --coverage --pool=forks`, ranking by **branch** coverage per TD14's method. **Suite 1719 passed / 1719 across 377 suites, 0 failures** — the 1719 figure TD2 recorded on 2026-10-08 was accurate, which is worth saying because this project's own notes have caught that figure stale four times.
 
   **TD14's carried pointer named the wrong file.** It listed the next-lowest as `analyst/index.ts` br 73.68%. After TD14 landed, `analyst/index.ts` is **not in the bottom fourteen at all**, and the file now sitting at 73.68% is **`src/asset-collector/index.ts`** — a different module that happens to share the number. Two files reading 73.68% is a coincidence of small denominators, and it is exactly the misattribution trap: re-measure, never carry a floor pointer forward.

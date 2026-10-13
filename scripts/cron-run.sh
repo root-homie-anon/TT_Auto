@@ -40,8 +40,17 @@ cd "${PROJECT_ROOT}"
 # npm run pipeline executes: tsx scripts/run-pipeline.ts
 # If a live process holds pipeline.lock, acquireLock() returns false and the
 # pipeline exits non-zero — that exit code propagates here unchanged.
-npm run pipeline
-EXIT_CODE=$?
+#
+# `|| EXIT_CODE=$?` rather than a bare call followed by `EXIT_CODE=$?`: under the
+# `set -e` above, a non-zero `npm run pipeline` aborts the script on the spot, so
+# the assignment, the failure message and the final `exit` below were all dead on
+# the one path they exist for. The exit code still propagated (that is what `set
+# -e` does), but the dated log — the only record an unattended run leaves — simply
+# stopped after the pipeline's own output, making a failed nightly run look
+# identical to one still in progress. Putting the call on the left of `||` makes
+# it part of a compound command, which `set -e` does not abort on.
+EXIT_CODE=0
+npm run pipeline || EXIT_CODE=$?
 
 if [ "${EXIT_CODE}" -eq 0 ]; then
   echo "=== cron-run.sh completed successfully at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
