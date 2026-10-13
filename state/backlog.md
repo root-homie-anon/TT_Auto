@@ -68,6 +68,16 @@ Deferred until revenue milestone. No backlog items yet.
 
   **Not resolved here because the resolution is a call:** declare the key and have something read it, or delete it and say in the roadmap that the crontab owns the schedule. Deleting operator-facing config is not cron's decision.
 
+  **The half that was cron's decision shipped 2026-10-13 (autonomous cron): the contract is now a test, and the undeclared key is pinned rather than guessed at.** `src/shared/__tests__/config-contract.test.ts` parses the `AppConfig` interface out of `src/shared/config.ts` with the TypeScript AST (not a brace-matching regex, so a future comment carrying a brace cannot fool it) and walks `config.json`, then compares in both directions: every config leaf is declared, and every required interface field is present. `pipeline.schedule` sits in a one-item `UNDECLARED_BY_DESIGN` list whose WHY names this item — so resolving TD17 *either* way (declare it, or delete it) makes that list wrong and fails the test that names it. The decision stays the user's; what is gone is the silence.
+
+  It lives apart from `config.test.ts` because that file mocks `fs` for its whole module and this one has to read the real artifacts.
+
+  **Four mutations land, including a predicate control** — the `filter(...)` / `toEqual([])` shape passes when the detector itself breaks, so it needed proving: an undeclared key added to `config.json` (1 failed), a required field deleted from it (1 failed), `schedule: string` declared in `AppConfig` (1 failed — this is TD17 resolved one way, and it fails as designed), and `configLeaves` stubbed to always return `[]` (3 failed, so the empty-list assertions are not vacuous). A missing `AppConfig` throws rather than returning an empty map, because an empty map reads as "config.json has everything required" — a silent pass in one direction.
+
+  **Verified:** `npx vitest run` **74 files / 1739 tests, 0 failures** (73 / 1730 before); `npx tsc --noEmit` exit 0.
+
+  **Still open, and still the whole of what is left:** whether `pipeline.schedule` becomes real or goes away, and the roadmap Phase A sentence that calls the run time configurable.
+
 - [x] **TD15. The coverage floor re-measured after TD14, and the live-logic floor adjudicated: no defect left in it.** Measured 2026-10-12 (autonomous cron) with `npx vitest run --coverage --pool=forks`, ranking by **branch** coverage per TD14's method. **Suite 1719 passed / 1719 across 377 suites, 0 failures** — the 1719 figure TD2 recorded on 2026-10-08 was accurate, which is worth saying because this project's own notes have caught that figure stale four times.
 
   **TD14's carried pointer named the wrong file.** It listed the next-lowest as `analyst/index.ts` br 73.68%. After TD14 landed, `analyst/index.ts` is **not in the bottom fourteen at all**, and the file now sitting at 73.68% is **`src/asset-collector/index.ts`** — a different module that happens to share the number. Two files reading 73.68% is a coincidence of small denominators, and it is exactly the misattribution trap: re-measure, never carry a floor pointer forward.
