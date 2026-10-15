@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'fs';
 import { resolve } from 'path';
 import { getProjectRoot } from './config.js';
 import type {
@@ -31,11 +31,40 @@ function readJson<T>(filename: string, fallback: T): T {
   const path = statePath(filename);
   if (!existsSync(path)) return fallback;
   const raw = readFileSync(path, 'utf-8');
-  return JSON.parse(raw) as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    // Deliberately NOT a silent fallback, even though `dashboard/src/lib/state-reader.ts`
+    // does exactly that for the same filenames. That module is a read-only viewer, where
+    // showing an empty panel beats crashing the page; this one is the authoritative store,
+    // and answering `[]` for a corrupt `product-queue.json` would make the next write
+    // persist that empty array over the operator's real queue. Losing the queue silently
+    // is worse than refusing to run.
+    //
+    // What is fixed here is the diagnosis: `JSON.parse` alone throws
+    // `Unexpected end of JSON input` naming nothing, so an operator got a stack trace
+    // with no file in it for a condition whose only remedy is knowing which file to
+    // inspect or delete.
+    const cause = err instanceof Error ? err.message : String(err);
+    throw new Error(`Corrupt state file ${filename} at ${path}: ${cause}`);
+  }
 }
 
 function writeJson<T>(filename: string, data: T): void {
-  writeFileSync(statePath(filename), JSON.stringify(data, null, 2), 'utf-8');
+  // Write-then-rename rather than a bare `writeFileSync`, because `rename` is atomic
+  // within a filesystem: a reader sees either the old file or the new one, never a
+  // half-written one. The non-atomic version was the reachable cause of the corruption
+  // the reader above now has to report -- every entry point writes through here, a run
+  // killed mid-write (operator Ctrl-C, launchd timeout, OOM) truncated the file, and the
+  // next run threw on startup.
+  //
+  // `dashboard/src/lib/approval.ts` already writes its gate file this way for this exact
+  // reason; the asymmetry was that the dashboard was hardened against corruption the
+  // core state layer could produce, while the core layer could still produce it.
+  const dest = statePath(filename);
+  const tmp = `${dest}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  renameSync(tmp, dest);
 }
 
 // Product queue

@@ -5,11 +5,13 @@ const {
   mockWriteFileSync,
   mockExistsSync,
   mockMkdirSync,
+  mockRenameSync,
 } = vi.hoisted(() => ({
   mockReadFileSync: vi.fn(),
   mockWriteFileSync: vi.fn(),
   mockExistsSync: vi.fn(),
   mockMkdirSync: vi.fn(),
+  mockRenameSync: vi.fn(),
 }));
 
 vi.mock('fs', () => ({
@@ -17,6 +19,10 @@ vi.mock('fs', () => ({
   writeFileSync: mockWriteFileSync,
   existsSync: mockExistsSync,
   mkdirSync: mockMkdirSync,
+  // `writeJson` writes a `.tmp` sibling and renames it over the destination, so a
+  // reader never sees a half-written file. Omitting this from the mock made every
+  // write throw inside the module under test.
+  renameSync: mockRenameSync,
 }));
 
 vi.mock('../config.js', () => ({
@@ -34,6 +40,7 @@ vi.mock('../config.js', () => ({
 import {
   trimErrors,
   appendError,
+  writeProductQueue,
   writeLastRun,
   readLastRun,
   getRetryableProducts,
@@ -531,5 +538,63 @@ describe('getRetryableProducts — state module integration', () => {
     mockReadFileSync.mockReturnValue(JSON.stringify([p]));
     const result = getRetryableProducts(NOW);
     expect(result).toHaveLength(1);
+  });
+});
+
+/*
+ * The atomic-write MECHANISM, pinned here rather than in `state-persistence.test.ts`.
+ *
+ * That file uses a real filesystem and can only observe the end state, which is
+ * identical either way -- reverting `writeJson` to a bare `writeFileSync` fails just 1
+ * of its 31 tests, and that one fails incidentally (a stale `.tmp` lingers) rather than
+ * because atomicity was measured. A mocked `fs` is the only place the write-then-rename
+ * is visible, so this is where it belongs.
+ */
+describe('writeJson — write-then-rename', () => {
+  const DEST = '/tmp/tt-auto-test/state/product-queue.json';
+
+  beforeEach(() => {
+    mockReadFileSync.mockReset();
+    mockWriteFileSync.mockReset();
+    mockRenameSync.mockReset();
+    mockExistsSync.mockReset();
+    mockExistsSync.mockReturnValue(true);
+  });
+
+  it('writes to a .tmp sibling rather than straight to the destination', () => {
+    writeProductQueue([]);
+    expect(mockWriteFileSync).toHaveBeenCalledWith(`${DEST}.tmp`, expect.any(String), 'utf-8');
+  });
+
+  it('never writes directly to the destination path', () => {
+    writeProductQueue([]);
+    const targets = mockWriteFileSync.mock.calls.map((c) => c[0]);
+    expect(targets).not.toContain(DEST);
+  });
+
+  it('renames the temp file onto the destination', () => {
+    writeProductQueue([]);
+    expect(mockRenameSync).toHaveBeenCalledWith(`${DEST}.tmp`, DEST);
+  });
+
+  // Order is the property that makes the rename atomic rather than decorative: a
+  // rename issued before the contents are written would publish an empty file.
+  it('writes the contents before renaming', () => {
+    writeProductQueue([]);
+    expect(mockWriteFileSync.mock.invocationCallOrder[0]).toBeLessThan(
+      mockRenameSync.mock.invocationCallOrder[0]!
+    );
+  });
+
+  it('puts the serialized payload in the temp file, not in the rename', () => {
+    writeProductQueue([
+      {
+        id: 'prod-1',
+        tiktokShopId: 'shop-1',
+        status: 'queued',
+      } as unknown as QueuedProduct,
+    ]);
+    const [, contents] = mockWriteFileSync.mock.calls[0]!;
+    expect(JSON.parse(contents as string)[0].id).toBe('prod-1');
   });
 });
