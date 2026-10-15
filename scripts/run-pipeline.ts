@@ -224,15 +224,22 @@ export async function main(): Promise<void> {
     if (
       posterResult.postedCount > 0 ||
       posterResult.skippedCount > 0 ||
-      posterResult.failures.length > 0
+      posterResult.failures.length > 0 ||
+      posterResult.unrecorded.length > 0
     ) {
       console.log(
         `[poster] posted ${posterResult.postedCount}, skipped ${posterResult.skippedCount}, ` +
-          `failed ${posterResult.failures.length}`,
+          `failed ${posterResult.failures.length}, unrecorded ${posterResult.unrecorded.length}`,
       );
     }
     for (const failure of posterResult.failures) {
       errors.push(`poster: ${failure.videoId} — ${failure.error}`);
+    }
+    for (const live of posterResult.unrecorded) {
+      errors.push(
+        `poster: ${live.videoId} is LIVE at ${live.tiktokVideoUrl} but was not recorded ` +
+          `— reconcile before re-approving (${live.error})`,
+      );
     }
 
     // Briefing

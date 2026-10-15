@@ -143,7 +143,7 @@ function makeProduct(overrides: Partial<QueuedProduct> = {}): QueuedProduct {
   } as unknown as QueuedProduct;
 }
 
-const NO_POSTER_ACTIVITY = { postedCount: 0, skippedCount: 0, failures: [] };
+const NO_POSTER_ACTIVITY = { postedCount: 0, skippedCount: 0, failures: [], unrecorded: [] };
 
 /** The last `writeLastRun` payload — the terminal record the `finally` writes. */
 const lastRunRecord = (): Record<string, unknown> =>
@@ -392,11 +392,58 @@ describe('run-pipeline main() — what reaches the run record', () => {
       postedCount: 0,
       skippedCount: 0,
       failures: [{ videoId: 'v-9', error: 'upload rejected' }],
+      unrecorded: [],
     });
 
     await main();
 
     expect(lastRunRecord()['errors']).toContain('poster: v-9 — upload rejected');
+  });
+
+  it('records a live-but-unrecorded post as a run error naming the url', async () => {
+    // A post the platform accepted but that posted.json never recorded is not a
+    // poster failure, so it travels in its own list — and it is the one outcome
+    // an operator must not miss, because re-approving the video posts it twice.
+    mockPostApprovedVideos.mockResolvedValue({
+      postedCount: 1,
+      skippedCount: 0,
+      failures: [],
+      unrecorded: [
+        {
+          videoId: 'v-9',
+          productSlug: 'mag',
+          tiktokVideoUrl: 'https://tiktok.com/v/live-9',
+          error: 'ENOSPC',
+        },
+      ],
+    });
+
+    await main();
+
+    expect(lastRunRecord()['errors']).toContain(
+      'poster: v-9 is LIVE at https://tiktok.com/v/live-9 but was not recorded — ' +
+        'reconcile before re-approving (ENOSPC)',
+    );
+  });
+
+  it('marks the run failed on a live-but-unrecorded post alone', async () => {
+    mockPostApprovedVideos.mockResolvedValue({
+      postedCount: 1,
+      skippedCount: 0,
+      failures: [],
+      unrecorded: [
+        {
+          videoId: 'v-9',
+          productSlug: 'mag',
+          tiktokVideoUrl: 'https://tiktok.com/v/live-9',
+          error: 'ENOSPC',
+        },
+      ],
+    });
+
+    await main();
+
+    expect(lastRunRecord()['currentStage']).toBe('failed');
   });
 
   it('marks the run failed on a poster failure alone', async () => {
@@ -406,6 +453,7 @@ describe('run-pipeline main() — what reaches the run record', () => {
       postedCount: 0,
       skippedCount: 0,
       failures: [{ videoId: 'v-9', error: 'upload rejected' }],
+      unrecorded: [],
     });
 
     await main();

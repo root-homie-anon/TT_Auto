@@ -86,6 +86,40 @@ Deferred until revenue milestone. No backlog items yet.
 
   **Receipts:** `npx vitest run` **79 files / 1815 tests, 0 failures** (74 / 1739 before — exactly the five new files); component subset **12 files / 204** (was 7 / 128); `npx tsc --noEmit` exit 0 in **both** the root and `dashboard/` packages (no lint script in this project). `product-table.tsx` and `error-log.tsx` were each copied aside with `cp` and restored from that copy (never `git checkout`), `diff -q` byte-identical after each mutation.
 
+- [x] **TD18. A post the platform accepted but that `posted.json` never recorded was reported as a post failure, so the operator's next move was to approve the same video again — and the posted-log entry that would have refused it is exactly what had failed to write.** Found 2026-10-15 (autonomous cron) by the defect-shape hunt TD15 asked for, applied to the auto-post gate rather than to a coverage ranking. Not found by measuring anything: `src/poster/index.ts` had 21 tests across its guards and posting paths, and this path was inside a `try` that every one of them exercised.
+
+  **The defect, in four lines.** `postApprovedVideos` ran the platform call and the local record inside one `try`:
+
+      try {
+        const { tiktokVideoUrl } = await options.poster.post(item);
+        markAsPosted(item.productId, tiktokVideoUrl);
+        postedIds.add(approved.videoId);
+        result.postedCount += 1;
+      } catch (err) { /* -> appendError 'Failed to post', result.failures.push */ }
+
+  `markAsPosted` (`content-manager/index.ts:129`) is a `readVideoQueue` → `writePosted` → `writeVideoQueue` → `writeProductQueue` chain over `writeJson`, which is a bare `writeFileSync` (`shared/state.ts:37-39`) with no guard. So on ENOSPC, EACCES, or a `state/` dir that went away, a video that **is live on TikTok** produced: `postedCount` 0, a `PostFailure` reading `Failed to post p1: ENOSPC...`, an `errors.json` line saying the same, no `posted.json` entry, the product still in the video queue — and `archiveApproval(approval, 'success')` still called at the end.
+
+  **Why that is worse than a lost record.** Every one of those signals tells the operator the post did not happen. The gate is per-run and archived, so the response to a failed post is to approve it again next run; `run-pipeline.ts` folds `failures` into the run's `errors` and marks the run failed, which is the same prompt. And the one thing that would refuse the second post — `postedIds`, seeded from `readPosted()` — can never contain it, because the write that would have put it there is the write that failed. The three independent duplicate guards (`postedIds.has`, the queue-membership check, `markAsPosted`'s own queue lookup) all read the state this path failed to write, so **the failure mode disables its own guards**. The outcome is a second public post of the same video, and the weekly cap (`isAtPostingLimit`) counts `posted.json`, so it does not see either of them.
+
+  **Fix: the platform call and the local record are now two separate failures, because they need opposite responses.** A refused post stays a `PostFailure` — nothing is live, re-approving is correct. A post the platform accepted increments `postedCount` and joins `postedIds` **before** the record is attempted, and a record failure lands in a new `PosterResult.unrecorded: UnrecordedPost[]` carrying the videoId, the slug, the **live url** and the error, with an `errors.json` line naming the video as `LIVE and absent from posted.json; reconcile it before approving it again`. `run-pipeline.ts` surfaces those in the run's `errors` as their own sentence and still marks the run failed — a live-but-unrecorded post is a worse outcome than a refused one, not a cleaner one.
+
+  **One sub-guard, and it is load-bearing rather than defensive.** The `appendError` that reports an unrecorded post writes to the same state dir that just failed, so it is wrapped: if it throws too, the message goes to `console.error` and the function still returns. Unwrapped, a failing state layer would throw out of `postApprovedVideos` and `run-pipeline` would lose the whole `PosterResult` — including `postedCount` and the url of every video that *did* go live this pass. Mutation 5 below pins this.
+
+  **Scope held deliberately.** `markAsPosted` itself is still not transactional — `writePosted` can land and `writeVideoQueue` then fail, leaving a recorded post still in the queue. That case is benign in a way this one is not: the posted-log entry exists, so `postedIds` refuses the second post and the stale queue row is cosmetic. Making the four writes atomic is a state-layer change, not a poster change, and is not what this item found.
+
+  **Tests: 14 new, 1830 total.** 13 in a new `postApprovedVideos when the platform accepted but the record failed` describe in `src/poster/__tests__/index.test.ts`, plus `reports no unrecorded posts on a clean pass` in the existing describe, plus 2 in `scripts/__tests__/run-pipeline.test.ts` pinning that an unrecorded post reaches the run's `errors` with its url and marks the run failed. The describe carries its own `beforeEach` resetting `mockMarkAsPosted` and `mockAppendError` — the file's `vi.clearAllMocks()` clears calls but **keeps implementations**, so a throwing one set by any test here would otherwise answer every later test in the file.
+
+  **Mutations — five, all landing, and two of them changed the work.**
+  - *Revert the defect* (one `try`, record inside it): fails **8 of 44** in `src/poster`. That is the finding.
+  - *The sloppier fix* — catch the record failure but push it onto `failures`, which is tidier and keeps `PosterResult` unchanged: fails **3**. It is wrong for the reason the item is about: the operator's signal is still "this did not post".
+  - *Set `postedIds.add` after `markAsPosted` instead of before*: fails **1**, `does not post a sibling that repeats the videoId` — a duplicate videoId inside one approval would post twice over.
+  - *Predicate control* — `recordFails()` stops throwing: fails **4**. The assertions are not vacuous.
+  - *Drop the `appendError` guard*: fails **1**, `returns the live post even when the error log cannot be written either`. **First attempt at this mutation proved nothing and is recorded so it is not miscounted:** deleting the `} catch (logErr) {` while leaving `try {` is a syntax error, and vitest reported `1 failed | 2 passed` test *files* with `16 passed` tests — which reads like a kill unless you notice the suite never collected. Re-run as a bare block (valid JS), `tsc` exit 0, it produced the result above.
+
+  Source was restored by `cp` from a pre-mutation copy after every run, never `git checkout --`, with `diff -q` confirming byte-identical restoration each time; `tsc --noEmit` exit 0 and the full suite re-run after the final restore.
+
+  **Verified:** `npx vitest run` **79 files / 1830 tests, 0 failures** (79 / 1814 before — the arithmetic reconciles, 1814 + 16); `npx tsc --noEmit` exit 0.
+
 - [ ] **TD17. `config.json` carries `pipeline.schedule: "02:00"`, which is undeclared in `AppConfig` and read by nothing — the "configurable" run time is a crontab line.** Filed 2026-10-13 (autonomous cron) while fixing TD16, with the measurement done so the next firing need not redo it.
 
   **Measured both directions** by walking `config.json` and the `AppConfig` interface body: **0** required interface fields are absent from `config.json`, and exactly **1** config leaf is undeclared — `pipeline.schedule`. A repo-wide grep finds no reader of it; the only other mentions are `state/roadmap.md` and `cron-run.sh`'s own usage comment, which tells the operator to "set StartCalendarInterval to **match** `config.json pipeline.schedule`" — i.e. hand-copy it. So roadmap Phase A's "Daily at a configurable time in `config.json` (`pipeline.schedule`)" is false: editing that key changes nothing, and the real schedule lives in a crontab this repo cannot see.

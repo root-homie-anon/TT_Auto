@@ -35,6 +35,19 @@ export interface PostFailure {
   error: string;
 }
 
+/**
+ * A video the platform accepted but whose local record could not be written.
+ * Counted in {@link PosterResult.postedCount} — it is live — and reported
+ * separately from {@link PostFailure} because the two need opposite responses:
+ * a refused post is safe to approve again, a live-but-unrecorded one is not.
+ */
+export interface UnrecordedPost {
+  videoId: string;
+  productSlug: string;
+  tiktokVideoUrl: string;
+  error: string;
+}
+
 /** Summary of one poster pass. Zero-valued on every clean-skip path (§8). */
 export interface PosterResult {
   runId: string;
@@ -42,6 +55,8 @@ export interface PosterResult {
   /** Already-posted (idempotency) or not present in the current video queue. */
   skippedCount: number;
   failures: PostFailure[];
+  /** Live on the platform, missing from `posted.json`. Needs operator reconciliation. */
+  unrecorded: UnrecordedPost[];
   processedAt: string;
 }
 
@@ -66,6 +81,7 @@ function zeroResult(runId: string, now: Date): PosterResult {
     postedCount: 0,
     skippedCount: 0,
     failures: [],
+    unrecorded: [],
     processedAt: now.toISOString(),
   };
 }
@@ -75,6 +91,11 @@ function zeroResult(runId: string, now: Date): PosterResult {
  * every guard failure: no gate file, `autoPost` off, `runId` mismatch, or
  * expiry. Expired and successful passes archive the gate file; `autoPost`-off
  * and `runId`-mismatch leave it in place for a later run.
+ *
+ * Per video the platform call and the local record are reported separately:
+ * a refused post lands in {@link PosterResult.failures}, a post the platform
+ * accepted but that could not be recorded lands in
+ * {@link PosterResult.unrecorded} and still counts toward `postedCount`.
  */
 export async function postApprovedVideos(
   options: PostApprovedVideosOptions,
@@ -128,11 +149,9 @@ export async function postApprovedVideos(
       continue;
     }
 
+    let tiktokVideoUrl: string;
     try {
-      const { tiktokVideoUrl } = await options.poster.post(item);
-      markAsPosted(item.productId, tiktokVideoUrl);
-      postedIds.add(approved.videoId);
-      result.postedCount += 1;
+      ({ tiktokVideoUrl } = await options.poster.post(item));
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       appendError({
@@ -147,6 +166,46 @@ export async function postApprovedVideos(
         productSlug: approved.productSlug,
         error,
       });
+      continue;
+    }
+
+    // The video is live from here on, so it counts as posted even if nothing
+    // below succeeds. `markAsPosted` is a `writeFileSync` chain and can throw
+    // (ENOSPC, EACCES, a state/ dir that went away); reporting that as a
+    // PostFailure would invite the operator to approve the same video again,
+    // and the posted.json entry that would have refused it is precisely what
+    // failed to write — so the duplicate guard cannot catch it either.
+    postedIds.add(approved.videoId);
+    result.postedCount += 1;
+    try {
+      markAsPosted(item.productId, tiktokVideoUrl);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      result.unrecorded.push({
+        videoId: approved.videoId,
+        productSlug: approved.productSlug,
+        tiktokVideoUrl,
+        error,
+      });
+      try {
+        appendError({
+          timestamp: now.toISOString(),
+          agent: 'poster',
+          level: 'error',
+          message:
+            `Posted ${approved.videoId} to ${tiktokVideoUrl} but could not record it: ` +
+            `${error} — the video is LIVE and absent from posted.json; reconcile it ` +
+            `before approving it again`,
+          productId: approved.videoId,
+        });
+      } catch (logErr) {
+        // appendError writes to the same state dir that just failed. Losing the
+        // diagnostic must not also discard the result that names the live post.
+        console.error(
+          `[poster] ${approved.videoId} is LIVE at ${tiktokVideoUrl}, unrecorded, ` +
+            `and the error log could not be written either: ${String(logErr)}`,
+        );
+      }
     }
   }
 

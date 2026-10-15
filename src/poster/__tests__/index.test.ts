@@ -249,4 +249,158 @@ describe('postApprovedVideos posting', () => {
     const result = await run(okPoster());
     expect(result.processedAt).toBe(NOW.toISOString());
   });
+
+  it('reports no unrecorded posts on a clean pass', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    const result = await run(okPoster());
+    expect(result.unrecorded).toEqual([]);
+  });
+});
+
+/**
+ * `markAsPosted` is the only thing that stops a second post of the same video,
+ * and it is a `writeFileSync` chain that can throw. These pin that a platform
+ * post which succeeded is never reported as a post failure just because the
+ * local record did not land.
+ */
+describe('postApprovedVideos when the platform accepted but the record failed', () => {
+  const DISK_FULL = "ENOSPC: no space left on device, open 'state/posted.json'";
+
+  // `vi.clearAllMocks()` clears calls but keeps implementations, so a throwing
+  // one set by any test here would answer every later test in the file.
+  beforeEach(() => {
+    mockMarkAsPosted.mockReset();
+    mockAppendError.mockReset();
+  });
+
+  function recordFails(message = DISK_FULL): void {
+    mockMarkAsPosted.mockImplementation(() => {
+      throw new Error(message);
+    });
+  }
+
+  it('counts the video as posted, because it is live on the platform', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    const result = await run(okPoster());
+    expect(result.postedCount).toBe(1);
+  });
+
+  it('does not report it as a post failure', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    const result = await run(okPoster());
+    expect(result.failures).toEqual([]);
+  });
+
+  it('reports it as unrecorded, carrying the live url for reconciliation', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    const result = await run(okPoster('https://tiktok.com/v/live-1'));
+    expect(result.unrecorded).toEqual([
+      {
+        videoId: 'p1',
+        productSlug: 'magnesium',
+        tiktokVideoUrl: 'https://tiktok.com/v/live-1',
+        error: DISK_FULL,
+      },
+    ]);
+  });
+
+  it('logs an error saying the video is live and absent from posted.json', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    await run(okPoster('https://tiktok.com/v/live-1'));
+    expect(mockAppendError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent: 'poster',
+        level: 'error',
+        productId: 'p1',
+        message: expect.stringContaining('LIVE and absent from posted.json'),
+      }),
+    );
+  });
+
+  it('names the live url in the logged error', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    await run(okPoster('https://tiktok.com/v/live-1'));
+    expect(mockAppendError.mock.calls[0]![0].message).toContain('https://tiktok.com/v/live-1');
+  });
+
+  it('does not post a sibling that repeats the videoId', async () => {
+    mockReadApproval.mockReturnValue(
+      approval({
+        approvedVideos: [
+          { videoId: 'p1', productSlug: 'a', title: 'A' },
+          { videoId: 'p1', productSlug: 'a', title: 'A' },
+        ],
+      }),
+    );
+    recordFails();
+    const poster = okPoster();
+    await run(poster);
+    expect(poster.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('still posts a sibling video with a different id', async () => {
+    mockReadApproval.mockReturnValue(
+      approval({
+        approvedVideos: [
+          { videoId: 'p1', productSlug: 'a', title: 'A' },
+          { videoId: 'p2', productSlug: 'b', title: 'B' },
+        ],
+      }),
+    );
+    mockReadVideoQueue.mockReturnValue([queueItem('p1'), queueItem('p2')]);
+    recordFails();
+    const result = await run(okPoster());
+    expect(result.postedCount).toBe(2);
+  });
+
+  it('still archives the gate file so re-firing needs a fresh approval', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    await run(okPoster());
+    expect(mockArchiveApproval).toHaveBeenCalledWith(
+      expect.objectContaining({ runId: RUN_ID }),
+      'success',
+    );
+  });
+
+  it('returns the live post even when the error log cannot be written either', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    mockAppendError.mockImplementation(() => {
+      throw new Error('EACCES: permission denied, open \'state/errors.json\'');
+    });
+    const result = await run(okPoster('https://tiktok.com/v/live-1'));
+    expect(result.unrecorded[0]!.tiktokVideoUrl).toBe('https://tiktok.com/v/live-1');
+  });
+
+  it('a refused post is still a failure, not an unrecorded one', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    const poster: PlatformPoster = { post: vi.fn().mockRejectedValue(new Error('platform 503')) };
+    const result = await run(poster);
+    expect(result.failures).toEqual([
+      { videoId: 'p1', productSlug: 'magnesium', error: 'platform 503' },
+    ]);
+  });
+
+  it('a refused post is not counted as posted', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    const poster: PlatformPoster = { post: vi.fn().mockRejectedValue(new Error('platform 503')) };
+    const result = await run(poster);
+    expect(result.postedCount).toBe(0);
+  });
+
+  it('a refused post leaves nothing in unrecorded', async () => {
+    mockReadApproval.mockReturnValue(approval());
+    recordFails();
+    const poster: PlatformPoster = { post: vi.fn().mockRejectedValue(new Error('platform 503')) };
+    const result = await run(poster);
+    expect(result.unrecorded).toEqual([]);
+  });
 });
