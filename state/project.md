@@ -10,7 +10,9 @@
 
 Current phase: **Operational hardening + daily-run discipline.** The phased plan solved correctness and reliability. What remains is automation, observability in the dashboard, and the missing pieces the plan explicitly excluded (auto-posting, TikTok analytics ingest, retry-from-previous-run).
 
-**Last session (2026-10-12, autonomous cron):** **the coverage floor re-measured after TD14 and the live-logic floor adjudicated — no defect left in it (TD15).** Suite **1719 passed / 1719 across 377 suites, 0 failures**; the 1719 TD2 recorded on 2026-10-08 was accurate.
+**Last session (2026-10-15, autonomous cron):** **the A/B sample's arm could discard a shippable video (TD20).** `generateAlternate`'s docblock promises a failed alternate is "logged and dropped, never propagated", and the code honoured that for a returned failure only — the `generate()` call was unguarded, sits after `result` is built and one line above `return { ok: true, result }`, and `assembleVideo` has no catch of its own. A throw out of the experiment's arm therefore failed a product whose primary video was already on disk. Wrapped in a `try`/`catch` that logs and returns `null`, so the docblock is true for both shapes. 13 existing alternate tests could not see it because `fakeGenerator` cannot throw; a `throwingGenerator` and three cases now pin it, and the wrong fix (swallow the throw but record an alternate anyway) is rejected by one of them. Suite **80 files / 1869 tests, 0 failures** — the 74/1739 recorded under TD17 was stale. Also recorded: `run-pipeline.ts:137` indexes the stage-policy table unguarded where its two sibling call sites both check first, which is safe today only because its input descends from `getRetryableProducts`.
+
+**Prior session (2026-10-12, autonomous cron):** **the coverage floor re-measured after TD14 and the live-logic floor adjudicated — no defect left in it (TD15).** Suite **1719 passed / 1719 across 377 suites, 0 failures**; the 1719 TD2 recorded on 2026-10-08 was accurate.
 
 TD14's carried pointer named the wrong file: it listed `analyst/index.ts` at br 73.68% as the next floor, but after TD14 landed that file is not in the bottom fourteen at all, and the module now reading 73.68% is **`src/asset-collector/index.ts`** — a different file sharing the number by coincidence of small denominators. **Re-measure a floor pointer; never carry one forward.**
 
@@ -18,7 +20,7 @@ All 20 of `asset-collector/index.ts`'s uncovered branches were read and adjudica
 
 **So the coverage-floor vein in `src/` is worked out.** The next firing should hunt by defect shape (the method behind the 10-05, 10-07 and 10-08 findings) or take an open `[USER-VERIFY]` product decision — not re-rank by coverage.
 
-**Prior session (2026-10-08, autonomous cron):** `state/errors.json` retention reached only one of four entry points (TD2 — fixed on the write path in `appendError`, plus a naive-date filter that silently dropped undateable entries), and `run-retry.ts`'s shell covered (TD14).
+**Earlier session (2026-10-08, autonomous cron):** `state/errors.json` retention reached only one of four entry points (TD2 — fixed on the write path in `appendError`, plus a naive-date filter that silently dropped undateable entries), and `run-retry.ts`'s shell covered (TD14).
 
 **Prior session (2026-10-01, autonomous cron):** **all ten operator entry points guarded and each with a test file** — `check-queue.ts`, `run-video.ts` and `run-researcher.ts` closed the set, and making `run-video.ts` importable surfaced a real defect: it stranded the pipeline lock on every failure exit, because `releaseLock()` sat on the happy path only and the three failure exits called `process.exit(1)`, which does not unwind. (This line previously read "6 of the 10 … remaining unimportable: check-queue.ts, run-video.ts, run-researcher.ts" — it was one firing stale and is corrected 2026-10-12.)
 

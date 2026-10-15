@@ -462,6 +462,21 @@ describe('produceAllVideos — production outcomes', () => {
 // D3c — provider selection and the single-hop fallback
 // ---------------------------------------------------------------------------
 
+/**
+ * A generator that violates the `VideoGenerator` contract by throwing instead of
+ * returning a `VideoFailure`. That is the shape a real provider's SDK error
+ * arrives in (D3e), and `assembleVideo` has no catch of its own either.
+ */
+function throwingGenerator(name: string, message = 'provider exploded'): VideoGenerator {
+  return {
+    name,
+    isAvailable: async () => true,
+    generate: async () => {
+      throw new Error(message);
+    },
+  };
+}
+
 function fakeGenerator(
   name: string,
   outcome: { ok: true } | { ok: false; kind: VideoFailure['kind'] },
@@ -837,6 +852,46 @@ describe('produceVideo — A/B sampling', () => {
       ALWAYS,
     );
     expect(videoOf(outcome).videoPath.endsWith('shop-1-final.mp4')).toBe(true);
+  });
+
+  /*
+   * The experiment's arm runs one line above `return { ok: true }`, with the
+   * primary's file already written. Before the catch, a throw out of it
+   * discarded a shippable video and failed the product -- which is exactly the
+   * reliability regression `generateAlternate`'s docblock says enabling
+   * sampling must not be.
+   */
+  it('still returns the primary video when the alternate throws', async () => {
+    const outcome = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), throwingGenerator('ffmpeg-slideshow')),
+      ALWAYS,
+    );
+    expect(videoOf(outcome).videoPath.endsWith('shop-1-final.mp4')).toBe(true);
+  });
+
+  it('reports success when the alternate throws', async () => {
+    const outcome = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), throwingGenerator('ffmpeg-slideshow')),
+      ALWAYS,
+    );
+    expect(outcome.ok).toBe(true);
+  });
+
+  it('omits the alternate record when the alternate throws', async () => {
+    const outcome = await produceVideo(
+      makeProduct(),
+      makeScript(),
+      makeManifest(),
+      selectionOf(fakeGenerator('kling', { ok: true }), throwingGenerator('ffmpeg-slideshow')),
+      ALWAYS,
+    );
+    expect(videoOf(outcome).alternate).toBeUndefined();
   });
 
   it('omits the alternate record when the alternate fails', async () => {

@@ -12,6 +12,7 @@ import {
 import {
   selectGenerator,
   shouldFallback,
+  type GenerationResult,
   type GeneratorSelection,
   type VideoGenerator,
   type VideoRequest,
@@ -145,6 +146,18 @@ async function generateWith(
  * experiment running alongside the pipeline; turning a shippable video into a
  * failed product because the experiment's arm did not render would make
  * enabling sampling a reliability regression.
+ *
+ * **That holds for a thrown alternate as well as a returned failure**, which it
+ * did not before: `generate()` is called one line above `return { ok: true }`,
+ * with the primary's file already on disk and `result` already built, so an
+ * exception out of the experiment's arm discarded a shippable video and failed
+ * the product. `assembleVideo` has no catch of its own — `statSync` on a file
+ * `existsSync` just approved, and anything `runFfmpeg` does not classify, both
+ * escape it — and a real generative provider (D3e) is where a thrown SDK error
+ * is the *expected* shape rather than the unlikely one. The `VideoGenerator`
+ * contract asks for a `VideoFailure`, so a throw is a contract violation; this
+ * is the arm where tolerating one costs nothing, because the only thing lost is
+ * the second half of a comparison.
  */
 async function generateAlternate(
   selection: GeneratorSelection,
@@ -168,7 +181,17 @@ async function generateAlternate(
     `[video-producer] A/B sample: also generating ${request.productId} with ${plan.generator.name}`,
   );
 
-  const alt = await plan.generator.generate(altRequest);
+  let alt: GenerationResult;
+  try {
+    alt = await plan.generator.generate(altRequest);
+  } catch (err) {
+    console.warn(
+      `[video-producer] A/B alternate threw for ${request.productId} ` +
+        `(${err instanceof Error ? err.message : String(err)}) — keeping the primary video`,
+    );
+    return null;
+  }
+
   if (!alt.ok) {
     console.warn(
       `[video-producer] A/B alternate failed for ${request.productId} (${alt.failure?.kind ?? 'error'}) — ` +
