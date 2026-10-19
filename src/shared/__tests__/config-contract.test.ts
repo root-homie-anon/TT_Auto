@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'fs';
-import { resolve } from 'path';
+import { readFileSync, readdirSync } from 'fs';
+import { join, resolve } from 'path';
 import ts from 'typescript';
 
 /**
@@ -26,6 +26,32 @@ const UNDECLARED_BY_DESIGN = ['pipeline.schedule'];
 
 interface DeclaredField {
   optional: boolean;
+  /** The declared type, source text, whitespace collapsed. */
+  type: string;
+}
+
+/** The JSON shapes a declared type admits. `object` is never a leaf here. */
+type JsonKind = 'string' | 'number' | 'boolean' | 'array';
+
+/**
+ * Every leaf type `AppConfig` currently declares is one of four primitives, so
+ * this mapping is total rather than best-effort. An unrecognised type throws
+ * instead of being skipped: a walker that silently ignores what it cannot read
+ * reports "no mismatches" for the half of the interface it never looked at,
+ * which is the same silent-pass this file exists to prevent.
+ */
+function declaredKind(type: string): JsonKind {
+  if (/\[\]$/.test(type) || /^Array</.test(type)) return 'array';
+  if (type === 'string' || type === 'number' || type === 'boolean') return type;
+  throw new Error(`declaredKind cannot read the declared type ${JSON.stringify(type)}`);
+}
+
+function jsonKind(value: unknown): JsonKind | 'null' | 'object' {
+  if (Array.isArray(value)) return 'array';
+  if (value === null) return 'null';
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'number' || kind === 'boolean') return kind;
+  return 'object';
 }
 
 function parseAppConfig(sourceText: string): Map<string, DeclaredField> {
@@ -46,7 +72,10 @@ function parseAppConfig(sourceText: string): Map<string, DeclaredField> {
       if (!ts.isPropertySignature(member)) continue;
       const name = member.name.getText(source);
       const path = prefix ? `${prefix}.${name}` : name;
-      fields.set(path, { optional: member.questionToken !== undefined });
+      fields.set(path, {
+        optional: member.questionToken !== undefined,
+        type: member.type ? member.type.getText(source).replace(/\s+/g, ' ') : '(none)',
+      });
       if (member.type && ts.isTypeLiteralNode(member.type)) {
         walk(member.type.members, path);
       }
@@ -80,6 +109,67 @@ function configPaths(value: unknown, prefix = ''): Set<string> {
 
 function undeclaredLeaves(config: unknown, declared: Map<string, DeclaredField>): string[] {
   return configLeaves(config).filter((path) => !declared.has(path));
+}
+
+/**
+ * Leaves whose value in config.json is not the shape `AppConfig` declares.
+ *
+ * `loadConfig` is a cast, so a string where a number is declared reaches
+ * arithmetic as a string and compiles clean — TD17 names "undeclared **or
+ * mis-typed**" as one failure class, and only the undeclared half was pinned.
+ * Array *elements* are checked too: `['a', 1]` under a `string[]` is the same
+ * lie one level down.
+ */
+function typeDisagreements(config: unknown, declared: Map<string, DeclaredField>): string[] {
+  return configLeaves(config)
+    .filter((path) => declared.has(path))
+    .flatMap((path) => {
+      const field = declared.get(path) as DeclaredField;
+      const expected = declaredKind(field.type);
+      const value = leafValue(config, path);
+      if (jsonKind(value) !== expected) {
+        return [`${path}: declared ${field.type}, config has ${jsonKind(value)}`];
+      }
+      if (expected !== 'array') return [];
+      const element = field.type.replace(/\[\]$/, '');
+      const offenders = (value as unknown[]).filter((item) => jsonKind(item) !== element);
+      return offenders.length > 0 ? [`${path}: declared ${field.type}, element is not ${element}`] : [];
+    });
+}
+
+/** The value config.json holds at a dotted path, or undefined. */
+function leafValue(config: unknown, path: string): unknown {
+  return path
+    .split('.')
+    .reduce<unknown>(
+      (node, key) =>
+        node === null || typeof node !== 'object'
+          ? undefined
+          : (node as Record<string, unknown>)[key],
+      config,
+    );
+}
+
+/** Every non-test `.ts` file under src/, which is where a config read would be. */
+function productionSources(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return entry.name === '__tests__' ? [] : productionSources(path);
+    return entry.name.endsWith('.ts') ? [path] : [];
+  });
+}
+
+/**
+ * Files that read a dotted config path. This repo reads config by the literal
+ * path — `config.pipeline.maxRunMinutes` in `shared/lock.ts` — so the dotted
+ * substring is a precise probe rather than a word search. A bare search for the
+ * last segment would not do: `schedule` matches `posting-schedule.ts`, which is
+ * a different concept entirely.
+ */
+function readersOf(path: string): string[] {
+  return productionSources(resolve(PROJECT_ROOT, 'src')).filter((file) =>
+    readFileSync(file, 'utf-8').includes(path),
+  );
 }
 
 function missingRequired(config: unknown, declared: Map<string, DeclaredField>): string[] {
@@ -148,5 +238,107 @@ describe('config.json / AppConfig contract', () => {
 
   it('treats an array value as a leaf rather than walking its indices', () => {
     expect(configLeaves({ d: ['x', 'y'] })).toEqual(['d']);
+  });
+});
+
+/**
+ * The other half of the failure class TD17 names. The cast that makes an
+ * undeclared key invisible makes a mis-typed one invisible too, and only the
+ * undeclared direction was pinned: a `"2"` where a number is declared reaches
+ * arithmetic as a string, compiles clean, and runs.
+ *
+ * Measured when this was written: 42 config leaves against 56 declared fields,
+ * 0 type disagreements. So this is a clean gate, not a baseline with entries.
+ */
+describe('config.json / AppConfig type agreement', () => {
+  it('gives every key config.json carries the shape AppConfig declares', () => {
+    expect(typeDisagreements(REAL_CONFIG, REAL_DECLARED)).toEqual([]);
+  });
+
+  it('reads the declared type off the real config.ts', () => {
+    expect(REAL_DECLARED.get('pipeline.maxRunMinutes')?.type).toBe('number');
+  });
+
+  it('flags a string where a number is declared', () => {
+    const declared = parseAppConfig(`export interface AppConfig { a: { b: number } }`);
+    expect(typeDisagreements({ a: { b: '2' } }, declared)).toEqual([
+      'a.b: declared number, config has string',
+    ]);
+  });
+
+  it('flags a number where a string is declared', () => {
+    const declared = parseAppConfig(`export interface AppConfig { a: { b: string } }`);
+    expect(typeDisagreements({ a: { b: 2 } }, declared)).toEqual([
+      'a.b: declared string, config has number',
+    ]);
+  });
+
+  it('flags a scalar where an array is declared', () => {
+    const declared = parseAppConfig(`export interface AppConfig { d: string[] }`);
+    expect(typeDisagreements({ d: 'x' }, declared)).toEqual([
+      'd: declared string[], config has string',
+    ]);
+  });
+
+  it('flags an array element of the wrong type', () => {
+    const declared = parseAppConfig(`export interface AppConfig { d: string[] }`);
+    expect(typeDisagreements({ d: ['x', 1] }, declared)).toEqual([
+      'd: declared string[], element is not string',
+    ]);
+  });
+
+  it('accepts an empty array under an array declaration', () => {
+    const declared = parseAppConfig(`export interface AppConfig { d: string[] }`);
+    expect(typeDisagreements({ d: [] }, declared)).toEqual([]);
+  });
+
+  it('says nothing about a key the interface does not declare, which is the other test', () => {
+    const declared = parseAppConfig(`export interface AppConfig { a: { b: number } }`);
+    expect(typeDisagreements({ a: { b: 1, z: 'x' } }, declared)).toEqual([]);
+  });
+
+  /**
+   * A walker that skipped what it could not read would report no mismatches for
+   * the part of the interface it never looked at. Every leaf type AppConfig
+   * declares today is one of four primitives, so this stays total by failing.
+   */
+  it('throws rather than skipping a declared type it cannot read', () => {
+    const declared = parseAppConfig(`export interface AppConfig { a: { b: SomeNamedType } }`);
+    expect(() => typeDisagreements({ a: { b: 1 } }, declared)).toThrow(/cannot read the declared type/);
+  });
+});
+
+/**
+ * `UNDECLARED_BY_DESIGN` exists so a gate can ship while TD17's resolution is
+ * still a user call. The hazard of any such allowlist is that the next real
+ * drift gets appended to it instead of fixed, and the test then passes having
+ * absorbed the finding — asserting the list against itself cannot catch that,
+ * because both sides move together.
+ *
+ * What is checkable is the *reason* each entry is on the list: nothing reads it.
+ * An entry naming a path some production file actually reads is not
+ * operator-facing dead config, and fails here.
+ */
+describe('the undeclared-by-design allowlist', () => {
+  it.each(UNDECLARED_BY_DESIGN)('%s is read by no production source', (path) => {
+    expect(readersOf(path)).toEqual([]);
+  });
+
+  it.each(UNDECLARED_BY_DESIGN)('%s is still a key config.json carries', (path) => {
+    expect(configLeaves(REAL_CONFIG)).toContain(path);
+  });
+
+  it.each(UNDECLARED_BY_DESIGN)('%s is still undeclared, so the entry is not stale', (path) => {
+    expect(REAL_DECLARED.has(path)).toBe(false);
+  });
+
+  // The predicate control: the scan above is only evidence if it can find a
+  // reader at all. `pipeline.maxRunMinutes` is read by `shared/lock.ts`.
+  it('finds the production reader of a path that has one', () => {
+    expect(readersOf('pipeline.maxRunMinutes').length).toBeGreaterThan(0);
+  });
+
+  it('does not count a test file as a production reader', () => {
+    expect(readersOf('pipeline.schedule')).toEqual([]);
   });
 });
