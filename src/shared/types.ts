@@ -46,10 +46,31 @@ export interface ProductScript {
 }
 
 /**
- * Every provider that may appear in a manifest. This list and the video
- * generator registry (`video-producer/index.ts`) name the same set — the
- * registry asserts itself against this at selection time, so registering a
- * generator without adding it here fails loudly before anything renders.
+ * Every provider that may appear in a manifest.
+ *
+ * This list and the video generator registry (`video-producer/index.ts`) do
+ * **not** name the same set, and this comment used to claim they did. The
+ * registry holds one generator, `ffmpeg-slideshow`; `kling` and `runway` are
+ * declared here and implemented nowhere. The containment runs one way:
+ *
+ *   registry ⊆ GENERATION_METHODS
+ *
+ * and only that way is enforced — `resolveGeneratorSelection` rejects a
+ * registered generator missing from this list, so registering one without
+ * adding it here still fails loudly before anything renders. That is the
+ * direction that protects the manifest, and it is the direction the casts at
+ * `video-producer/index.ts` rely on.
+ *
+ * The other direction is deliberately unenforced: a name here that nothing
+ * implements is a planned provider, not drift. It is also, exactly, the shape
+ * of the `kling` incident — `config.json` advertising an integration that does
+ * not exist — so the thing that actually guards against it is not this list
+ * but `selectGenerator`, which resolves the configured slug against the
+ * registry and nothing else. `isGenerationMethod` must never be used to
+ * validate a config slug: it returns true for `kling`.
+ *
+ * `config-contract.test.ts` pins the shipped `config.json` against the real
+ * registry so that mistake fails a test rather than a pipeline run.
  */
 export const GENERATION_METHODS = ['ffmpeg-slideshow', 'kling', 'runway'] as const;
 

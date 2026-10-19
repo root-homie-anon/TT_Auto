@@ -3,6 +3,10 @@ import { readFileSync, readdirSync } from 'fs';
 import { join, resolve } from 'path';
 import ts from 'typescript';
 
+import { buildGeneratorRegistry } from '../../video-producer/index.js';
+import { selectGenerator } from '../../video-producer/provider.js';
+import { isGenerationMethod } from '../types.js';
+
 /**
  * `loadConfig` is a cast, not a validator, so a key config.json carries that
  * `AppConfig` never declares is indistinguishable from a correct one at compile
@@ -340,5 +344,74 @@ describe('the undeclared-by-design allowlist', () => {
 
   it('does not count a test file as a production reader', () => {
     expect(readersOf('pipeline.schedule')).toEqual([]);
+  });
+});
+
+/**
+ * The value half of the same contract, for the two keys where a wrong value is
+ * not a type error.
+ *
+ * Every other check in this file compares *shapes*: does `config.json` carry a
+ * key `AppConfig` declares, and of the declared kind. `video.primaryGenerator`
+ * and `video.fallbackGenerator` pass that check with any string at all, because
+ * `AppConfig` types them as `string` — no config field in this repo is
+ * union-typed. The set of strings that actually work is the generator registry,
+ * and until now nothing compared the two artifacts.
+ *
+ * That gap is how `config.json` came to advertise `"primaryGenerator": "kling"`
+ * for an integration that does not exist — the incident `provider.ts` and
+ * `docs/architecture/video-provider.md` both name. `selectGenerator` throws on
+ * an unknown slug, so the lie surfaced at run time, mid-pipeline, on a machine
+ * with no operator watching. It belongs here instead, before anything runs.
+ *
+ * `index.test.ts` looks like it already covers this — it asserts
+ * `resolveGeneratorSelection().primary.name` — but that file mocks
+ * `shared/config.js`, so it resolves a fixture against the registry and would
+ * stay green with any value whatsoever in the shipped `config.json`. This file
+ * reads the real artifacts, which is why the assertion goes here.
+ */
+describe('config.json generator slugs against the real registry', () => {
+  const registry = buildGeneratorRegistry();
+  const video = (REAL_CONFIG as { video: Record<string, unknown> }).video;
+
+  it('resolves the shipped primaryGenerator', () => {
+    expect(() =>
+      selectGenerator(
+        {
+          primaryGenerator: video['primaryGenerator'] as string,
+          fallbackGenerator: video['fallbackGenerator'] as string,
+        },
+        registry,
+      ),
+    ).not.toThrow();
+  });
+
+  it('resolves it to a generator the registry actually holds', () => {
+    const selection = selectGenerator(
+      {
+        primaryGenerator: video['primaryGenerator'] as string,
+        fallbackGenerator: video['fallbackGenerator'] as string,
+      },
+      registry,
+    );
+
+    expect(registry).toContain(selection.primary);
+  });
+
+  // The slug is also what lands in a manifest, so it has to be a value the
+  // manifest type admits. The registry self-check in `resolveGeneratorSelection`
+  // asserts this for registered generators; this asserts it for the one the
+  // operator actually configured, which is the narrower and more useful claim.
+  it('records the configured primary as a manifest-recordable method', () => {
+    expect(isGenerationMethod(video['primaryGenerator'] as string)).toBe(true);
+  });
+
+  // The predicate control: the assertions above are only evidence if this
+  // machinery can reject a bad slug. Without it, a `selectGenerator` that threw
+  // for nothing would read as three passes.
+  it('rejects a slug the registry does not hold', () => {
+    expect(() =>
+      selectGenerator({ primaryGenerator: 'kling', fallbackGenerator: '' }, registry),
+    ).toThrow(/unknown generator "kling"/);
   });
 });
