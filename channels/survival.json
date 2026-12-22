@@ -1,0 +1,32 @@
+{
+  "slug": "survival",
+  "name": "Survival",
+  "niche": "Preparedness and outdoor gear",
+  "rollout": 1,
+  "enabled": true,
+  "tiktokHandle": "",
+  "modes": ["growth", "showcase"],
+  "growth": {
+    "formats": [
+      {
+        "id": "power-out-72h",
+        "prompt": "Power is out for 72 hours. Pause to see the one item you get.",
+        "items": [
+          "hand-crank radio",
+          "water filter",
+          "headlamp",
+          "power bank",
+          "camp stove",
+          "first aid kit",
+          "emergency blanket",
+          "multitool"
+        ]
+      }
+    ]
+  },
+  "showcase": {
+    "formats": ["comparison", "use-case", "spec-breakdown", "three-things", "problem-product"]
+  },
+  "claims": { "labelFactsOnly": false, "bannedPhrases": [] },
+  "listing": { "minPhotos": 3, "preferSellerVideo": true, "requireMultiAngle": false }
+}

@@ -1,0 +1,203 @@
+// Engine database. String-typed status/kind columns are constrained by unions in src/shared/.
+// SQLite has no array columns: list-valued fields are Json holding arrays.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+  runtime             = "nodejs"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// One of the owner's TikTok creator accounts (one per channel). Never logged into by the engine.
+model Account {
+  id          String   @id @default(cuid())
+  channelSlug String   @unique // channels/<slug>.json
+  handle      String
+  createdAt   DateTime @default(now())
+
+  snapshots AccountSnapshot[]
+  videos    Video[]
+}
+
+// Account-level stats as imported by the owner (followers, affiliate status), one row per import.
+model AccountSnapshot {
+  id              Int      @id @default(autoincrement())
+  accountId       String
+  capturedAt      DateTime
+  followers       Int
+  /// none | link-sharing | pilot | full
+  affiliateStatus String
+  commissionUsd   Float?
+  source          String // manual | csv
+  importedAt      DateTime @default(now())
+
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, capturedAt])
+}
+
+// A marketplace listing supplied by the owner and scored for one channel.
+model Product {
+  id             String   @id @default(cuid())
+  channelSlug    String
+  listingUrl     String
+  title          String
+  sellerName     String?
+  priceCents     Int?
+  commissionPct  Float?
+  /// Units sold per day, when the source provides it.
+  salesVelocity  Float?
+  /// Facts the claims check may cite: label text, specs, as given by the listing.
+  facts          Json
+  score          Float?
+  /// new | shortlisted | rejected | used
+  status         String   @default("new")
+  rejectReason   String?
+  createdAt      DateTime @default(now())
+
+  assets Asset[]
+  videos Video[]
+
+  @@unique([channelSlug, listingUrl])
+  @@index([channelSlug, status, score])
+}
+
+// Any media file the engine holds: real listing media (never modified) or generated material.
+model Asset {
+  id        String   @id @default(cuid())
+  /// listing-photo | seller-video | scene | voiceover | avatar | render | cover
+  kind      String
+  /// listing (real product pixels, used untouched) | generated
+  origin    String
+  path      String
+  sha256    String
+  productId String?
+  videoId   String?
+  vendor    String?
+  costUsd   Float?
+  meta      Json
+  createdAt DateTime @default(now())
+
+  product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  video   Video?   @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@index([videoId])
+}
+
+model Video {
+  id           String    @id @default(cuid())
+  accountId    String
+  /// growth | showcase | avatar
+  mode         String
+  /// Growth format id or showcase format name.
+  format       String
+  productId    String?
+  /// concept | scripted | assets | assembled | rejected | packaged | posted | failed
+  status       String    @default("concept")
+  concept      Json?
+  script       Json?
+  compliance   Json?
+  failReason   String?
+  packagePath  String?
+  postedAt     DateTime?
+  tiktokUrl    String?
+  createdAt    DateTime  @default(now())
+
+  account  Account         @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  product  Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
+  assets   Asset[]
+  metrics  VideoMetrics[]
+  comments Comment[]
+
+  @@index([accountId, status])
+  @@index([accountId, createdAt])
+}
+
+// Per-video performance as imported by the owner, one row per import (keeps the history).
+model VideoMetrics {
+  id            Int      @id @default(autoincrement())
+  videoId       String
+  capturedAt    DateTime
+  views         Int
+  avgWatchS     Float?
+  completionPct Float?
+  likes         Int?
+  comments      Int?
+  shares        Int?
+  follows       Int?
+  clicks        Int?
+  orders        Int?
+  commissionUsd Float?
+  source        String // manual | csv
+  importedAt    DateTime @default(now())
+
+  video Video @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@index([videoId, capturedAt])
+}
+
+// Comment text imported by the owner; growth-mode answers are tallied into demand data.
+model Comment {
+  id         Int      @id @default(autoincrement())
+  videoId    String
+  text       String
+  author     String?
+  /// Category the comment names (e.g. "water filter"), filled by the tally step.
+  category   String?
+  importedAt DateTime @default(now())
+
+  video Video @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@index([videoId])
+  @@index([category])
+}
+
+model LlmCall {
+  id               Int      @id @default(autoincrement())
+  stage            String
+  videoId          String?
+  model            String
+  inputTokens      Int
+  outputTokens     Int
+  cacheReadTokens  Int      @default(0)
+  cacheWriteTokens Int      @default(0)
+  costUsd          Float
+  ok               Boolean
+  error            String?
+  at               DateTime
+
+  @@index([at])
+  @@index([videoId])
+}
+
+// SQLite-backed job queue (ported from Clipper Craft).
+model Job {
+  id           Int       @id @default(autoincrement())
+  kind         String // JobKind
+  lane         String // JobLane
+  videoId      String?
+  payload      Json
+  status       String // JobStatus
+  attempts     Int       @default(0)
+  maxAttempts  Int
+  runAfter     DateTime
+  leaseOwner   String?
+  leaseUntil   DateTime?
+  lastError    String?
+  progress     Float? // 0..1 while running, when the handler can tell
+  progressText String?
+  dedupeKey    String?
+  createdAt    DateTime
+  startedAt    DateTime?
+  finishedAt   DateTime?
+
+  @@index([status, lane, runAfter])
+  @@index([dedupeKey, status])
+  @@index([status, leaseUntil])
+}

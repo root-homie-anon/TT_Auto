@@ -1,0 +1,32 @@
+{
+  "slug": "tech",
+  "name": "Tech",
+  "niche": "Gadgets and desk/phone accessories",
+  "rollout": 1,
+  "enabled": true,
+  "tiktokHandle": "",
+  "modes": ["growth", "showcase"],
+  "growth": {
+    "formats": [
+      {
+        "id": "desk-upgrade-under-25",
+        "prompt": "Pause for your desk upgrade under $25.",
+        "items": [
+          "monitor light bar",
+          "cable organizer",
+          "phone stand",
+          "desk mat",
+          "USB-C hub",
+          "wireless charger",
+          "laptop riser",
+          "mini desk fan"
+        ]
+      }
+    ]
+  },
+  "showcase": {
+    "formats": ["comparison", "use-case", "spec-breakdown", "three-things", "problem-product"]
+  },
+  "claims": { "labelFactsOnly": false, "bannedPhrases": [] },
+  "listing": { "minPhotos": 3, "preferSellerVideo": true, "requireMultiAngle": false }
+}

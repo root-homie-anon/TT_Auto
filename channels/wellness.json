@@ -1,0 +1,41 @@
+{
+  "slug": "wellness",
+  "name": "Wellness",
+  "niche": "Health and wellness supplements",
+  "rollout": 3,
+  "enabled": false,
+  "tiktokHandle": "",
+  "modes": ["growth", "showcase"],
+  "growth": {
+    "formats": [
+      {
+        "id": "morning-routine-roulette",
+        "prompt": "Pause to see the one habit you add to your morning.",
+        "items": [
+          "glass of water first",
+          "10-minute walk",
+          "stretch routine",
+          "journal one line",
+          "no phone for 30 minutes",
+          "make your bed"
+        ]
+      }
+    ]
+  },
+  "showcase": { "formats": ["spec-breakdown", "three-things"] },
+  "claims": {
+    "labelFactsOnly": true,
+    "bannedPhrases": [
+      "cure",
+      "treat",
+      "heal",
+      "weight loss",
+      "lose weight",
+      "GLP-1",
+      "burn fat",
+      "detox",
+      "boost immunity"
+    ]
+  },
+  "listing": { "minPhotos": 3, "preferSellerVideo": true, "requireMultiAngle": false }
+}

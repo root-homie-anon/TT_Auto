@@ -1,0 +1,28 @@
+{
+  "slug": "clothing",
+  "name": "Clothing",
+  "niche": "Women's clothing",
+  "rollout": 2,
+  "enabled": false,
+  "tiktokHandle": "",
+  "modes": ["growth", "avatar"],
+  "growth": {
+    "formats": [
+      {
+        "id": "outfit-roulette-brunch",
+        "prompt": "Weekend brunch. Pause to see the outfit you're wearing.",
+        "items": [
+          "linen wide-leg set",
+          "floral midi dress",
+          "denim and white tee",
+          "satin slip skirt",
+          "knit cardigan set",
+          "wrap dress"
+        ]
+      }
+    ]
+  },
+  "showcase": { "formats": [] },
+  "claims": { "labelFactsOnly": false, "bannedPhrases": [] },
+  "listing": { "minPhotos": 4, "preferSellerVideo": true, "requireMultiAngle": true }
+}

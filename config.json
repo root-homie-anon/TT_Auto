@@ -1,0 +1,49 @@
+{
+  "paths": {
+    "state": "state",
+    "data": "data",
+    "out": "out",
+    "channels": "channels"
+  },
+  "bin": {
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe"
+  },
+  "queue": {
+    "poll_ms": 1000,
+    "lease_s": 120,
+    "lanes": { "cpu": 1, "net": 2, "llm": 2 },
+    "max_attempts": 3,
+    "backoff_base_s": 30
+  },
+  "llm": {
+    "model": "claude-sonnet-5-6",
+    "price_in_per_mtok": 2,
+    "price_out_per_mtok": 10,
+    "price_cache_read_per_mtok": 0.1,
+    "price_cache_write_per_mtok": 2.5
+  },
+  "render": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "encode": {
+      "codec": "libx264",
+      "preset": "slow",
+      "crf": 18,
+      "maxBitrate": "16M",
+      "audioBitrate": "192k",
+      "lufs": -14,
+      "truePeak": -1
+    },
+    "captions": {
+      "font": "Arial Black",
+      "size": 78,
+      "centerY": 1450,
+      "color": "#ffffff",
+      "highlight": "#ffd400",
+      "outline": 6,
+      "uppercase": true
+    }
+  }
+}
