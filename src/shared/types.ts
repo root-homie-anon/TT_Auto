@@ -7,7 +7,13 @@ export type JobStatus = (typeof JOB_STATUSES)[number];
 
 // Each pipeline stage adds its kinds as it lands. A runner only claims kinds it has a handler
 // for, so a kind can be enqueued before its handler exists; it waits in the queue.
-export const JOB_KINDS = ['growth.script', 'test.noop', 'test.sleep', 'test.fail'] as const;
+export const JOB_KINDS = [
+  'growth.script',
+  'growth.assemble',
+  'test.noop',
+  'test.sleep',
+  'test.fail',
+] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 
 export type JsonValue =

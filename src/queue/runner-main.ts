@@ -5,6 +5,7 @@ import { loadConfig } from '../config/load.js';
 import { openDb } from '../db/db.js';
 import { claudeWriter } from '../llm/writer.js';
 import { killAllChildren } from '../proc/run.js';
+import { assembleHandler } from '../stages/assemble.js';
 import { scriptHandler } from '../stages/script.js';
 import { testHandlers, type HandlerMap } from './handlers.js';
 import { startRunner } from './runner.js';
@@ -22,6 +23,7 @@ const handlers: HandlerMap = {
       job,
       ctx,
     ),
+  'growth.assemble': async (job, ctx) => assembleHandler(loadChannels(ctx.config))(job, ctx),
 };
 
 const log = (msg: string): void => console.log(`${new Date().toISOString()} ${msg}`);
