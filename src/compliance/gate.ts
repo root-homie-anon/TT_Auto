@@ -41,22 +41,15 @@ export interface GateReport {
   checks: CheckResult[];
 }
 
+/** What the text-only checks need, so stage 3 can run them before any asset is paid for. */
+export type ScriptGateInput = Pick<GateInput, 'channel' | 'concept' | 'script' | 'recent'>;
+
 /** Returns the evidence for a pass; throws a Rejection (or anything else) to reject. */
-type Check = (input: GateInput) => string | Promise<string>;
+type Check<T> = (input: T) => string | Promise<string>;
 
 class Rejection extends Error {}
 
-const CHECKS: Record<string, Check> = {
-  'mode-supported': ({ mode }) => {
-    if (mode !== 'growth') {
-      throw new Rejection(`${mode} needs product-pixel and claims checks that are not built yet`);
-    }
-    return 'growth video, no shoppable content';
-  },
-  'no-product': ({ productId }) => {
-    if (productId) throw new Rejection(`growth video is linked to product ${productId}`);
-    return 'no listing attached';
-  },
+const SCRIPT_CHECKS: Record<string, Check<ScriptGateInput>> = {
   'engagement-bait': ({ script }) =>
     noneFound(findEngagementBait(scriptTexts(script)), 'engagement bait'),
   'fabricated-proof': ({ script }) =>
@@ -98,6 +91,20 @@ const CHECKS: Record<string, Check> = {
     }
     return `closest of ${recent.length} recent videos shares ${Math.round(closest * 100)}% of its words`;
   },
+};
+
+const CHECKS: Record<string, Check<GateInput>> = {
+  'mode-supported': ({ mode }) => {
+    if (mode !== 'growth') {
+      throw new Rejection(`${mode} needs product-pixel and claims checks that are not built yet`);
+    }
+    return 'growth video, no shoppable content';
+  },
+  'no-product': ({ productId }) => {
+    if (productId) throw new Rejection(`growth video is linked to product ${productId}`);
+    return 'no listing attached';
+  },
+  ...SCRIPT_CHECKS,
   'ai-label-reminder': ({ postNote }) => {
     if (!postNote.includes(AI_LABEL_REMINDER)) throw new Rejection('post.md lacks the reminder');
     return 'reminder is in post.md';
@@ -113,9 +120,14 @@ const CHECKS: Record<string, Check> = {
   },
 };
 
-export async function runGate(input: GateInput): Promise<GateReport> {
+export const runGate = (input: GateInput): Promise<GateReport> => runChecks(CHECKS, input);
+
+export const runScriptGate = (input: ScriptGateInput): Promise<GateReport> =>
+  runChecks(SCRIPT_CHECKS, input);
+
+async function runChecks<T>(all: Record<string, Check<T>>, input: T): Promise<GateReport> {
   const checks: CheckResult[] = [];
-  for (const [check, run] of Object.entries(CHECKS)) {
+  for (const [check, run] of Object.entries(all)) {
     try {
       checks.push({ check, pass: true, evidence: await run(input) });
     } catch (e) {
