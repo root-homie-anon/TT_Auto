@@ -125,7 +125,7 @@ One folder per video:
 ## 7. Feedback loop (manual import)
 
 No platform integration. The owner exports or pastes per-video metrics (views, average watch time, completion, comments, follows, and for shoppable videos clicks and orders) and comment text. The engine then:
-- Tallies comment answers by category to steer product selection
+- Tallies comment answers by category to steer product selection (`npm run feedback`, columns in its usage text)
 - Reweights formats by retention and follow rate per channel
 - Flags formats whose reach collapses (possible feed-eligibility problem) for review
 

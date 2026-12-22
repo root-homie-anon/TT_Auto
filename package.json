@@ -8,6 +8,7 @@
   },
   "scripts": {
     "runner": "tsx src/queue/runner-main.ts",
+    "feedback": "tsx src/cli/feedback.ts",
     "db:migrate": "prisma migrate dev",
     "db:generate": "prisma generate",
     "typecheck": "tsc --noEmit",
