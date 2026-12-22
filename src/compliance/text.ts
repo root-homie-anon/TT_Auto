@@ -29,6 +29,15 @@ const FABRICATED_PROOF: readonly RegExp[] = [
   /\b(?:my|our)\s+(?:customers?|clients?|patients?)\s+(?:say|said|love|loved)\b/,
 ];
 
+/** TikTok Shop bans game-of-chance framing in videos even when nothing can be won. */
+const CHANCE_GAME: readonly RegExp[] = [
+  /\b(?:lottery|lotto|roulette|raffles?|sweepstakes?|jackpot|casino|slot\s+machines?|claw\s+machines?)\b/,
+  /\b(?:gambl(?:e|es|ed|ing|er|ers)|wagers?)\b/,
+  /\blucky\s+(?:draw|spin|wheel|scoops?|dip)\b/,
+  /\b(?:spin|spinning)\s+(?:the|a|to|for)\b/,
+  /\bplace\s+your\s+bets?\b/,
+];
+
 /** Lower-case, one space between words, no invisible characters or typographic quotes to hide behind. */
 export function normalize(text: string): string {
   return text
@@ -52,6 +61,10 @@ export function findEngagementBait(texts: readonly string[]): string[] {
 
 export function findFabricatedProof(texts: readonly string[]): string[] {
   return findAll(texts, FABRICATED_PROOF);
+}
+
+export function findChanceGame(texts: readonly string[]): string[] {
+  return findAll(texts, CHANCE_GAME);
 }
 
 /** Channel-banned phrases in any inflection: "treat" also catches "treats" and "treatment". */

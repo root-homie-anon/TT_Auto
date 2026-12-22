@@ -3,6 +3,7 @@ import type { MediaInfo } from '../ffmpeg/probe.js';
 import type { GrowthConcept, Script } from '../stages/types.js';
 import {
   findBannedPhrases,
+  findChanceGame,
   findEngagementBait,
   findFabricatedProof,
   normalize,
@@ -52,6 +53,8 @@ class Rejection extends Error {}
 const SCRIPT_CHECKS: Record<string, Check<ScriptGateInput>> = {
   'engagement-bait': ({ script }) =>
     noneFound(findEngagementBait(scriptTexts(script)), 'engagement bait'),
+  'chance-game': ({ script }) =>
+    noneFound(findChanceGame(scriptTexts(script)), 'game-of-chance wording'),
   'fabricated-proof': ({ script }) =>
     noneFound(findFabricatedProof(scriptTexts(script)), 'invented proof'),
   'banned-phrases': ({ script, channel }) =>

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { AI_LABEL_REMINDER, runGate, type GateInput } from '../src/compliance/gate.js';
 import {
   findBannedPhrases,
+  findChanceGame,
   findEngagementBait,
   findFabricatedProof,
   normalize,
@@ -87,6 +88,13 @@ describe('compliance gate', () => {
     expect(await failures({ postNote: 'post it' })).toEqual(['ai-label-reminder']);
   });
 
+  it('rejects a caption that calls the video a lottery', async () => {
+    const { script } = cleanVideo();
+    expect(await failures({ script: { ...script, caption: 'The outage lottery' } })).toEqual([
+      'chance-game',
+    ]);
+  });
+
   it('reads hashtags as text', async () => {
     const { script } = cleanVideo();
     expect(await failures({ script: { ...script, hashtags: ['#follow_for_follow'] } })).toEqual([
@@ -96,6 +104,20 @@ describe('compliance gate', () => {
 });
 
 describe('phrase rules', () => {
+  it.each(['Welcome to the gear lottery', 'Lucky draw time', 'Spin the wheel', 'place your bets'])(
+    'flags game-of-chance wording: %s',
+    (text) => {
+      expect(findChanceGame([normalize(text)])).not.toEqual([]);
+    },
+  );
+
+  it.each(['Draw water from a creek', 'The fan spins quietly', 'You got lucky with that one'])(
+    'allows ordinary words near chance terms: %s',
+    (text) => {
+      expect(findChanceGame([normalize(text)])).toEqual([]);
+    },
+  );
+
   it.each([
     'Follow for part 2',
     'follow me',

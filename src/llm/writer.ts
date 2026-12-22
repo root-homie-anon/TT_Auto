@@ -21,6 +21,7 @@ What makes a good one:
 Hard limits. TikTok penalises the account for these:
 - Never ask for a follow, like, share, save, tag or repost, and never offer anything in return for engagement. Asking a real question is fine.
 - Never mention a prize, a giveaway or winning.
+- Never frame it as gambling or a game of chance: no lottery, roulette, raffle, jackpot, lucky draw or spinning a wheel.
 - Never claim personal experience, testing, expert approval or results. There is no person behind the voice.
 - Name no brand, price, specification or performance figure, except one already in the on-screen prompt.
 - Make no safety or medical promise about any item.`;
